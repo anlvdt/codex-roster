@@ -1,38 +1,31 @@
 import AppKit
 import SwiftUI
 
-/// Single tabbed hub for Settings / Operations / About / Backup (replaces multiple popup windows).
+/// Single window for settings, backup, operations and about, with a sidebar.
 struct RosterConsoleView: View {
     @EnvironmentObject private var store: AccountStore
     @EnvironmentObject private var language: LanguageStore
     @ObservedObject private var selection = RosterConsoleSelection.shared
 
     var body: some View {
-        VStack(spacing: 0) {
-            consoleTabBar
-            if let toast = store.toast {
-                RosterToastBanner(toast: toast) { store.toast = nil }
-                Divider()
-            }
-            if let warning = store.statusWarnings.first {
-                RosterToastBanner(
-                    toast: RosterToast(text: warning, kind: .failure),
-                    dismiss: { store.dismissStatusWarnings() }
-                )
-                Divider()
-            }
+        HStack(spacing: 0) {
+            sidebar
             Divider()
-            tabContent
-                .rosterConsoleTypography()
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            VStack(spacing: 0) {
+                banners
+                tabContent
+                    .rosterConsoleTypography()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
         }
         .frame(
-            minWidth: RosterSecondaryChrome.consoleWidth,
+            minWidth: RosterSecondaryChrome.consoleMinWidth,
             idealWidth: RosterSecondaryChrome.consoleWidth,
-            minHeight: RosterSecondaryChrome.consoleHeight,
+            minHeight: RosterSecondaryChrome.consoleMinHeight,
             idealHeight: RosterSecondaryChrome.consoleHeight
         )
-        .background(.background)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .tint(TimelinePalette.quota)
         .alert("Codex Roster", isPresented: Binding(
             get: { store.errorMessage != nil },
             set: { if !$0 { store.errorMessage = nil } }
@@ -49,97 +42,59 @@ struct RosterConsoleView: View {
         // SwiftUI `Window(title:)` does not refresh when LanguageStore changes.
         .background {
             SyncNamedWindowTitle(
-                title: language.text("Bảng điều khiển", "Roster Console"),
+                title: RosterWindowSurface.consoleWindowTitle(),
                 windowID: RosterConsoleTab.windowID
             )
         }
         .onChange(of: language.language) { _, _ in
             RosterWindowSurface.syncConsoleWindowTitle(
-                language.text("Bảng điều khiển", "Roster Console")
+                RosterWindowSurface.consoleWindowTitle()
             )
         }
     }
 
-    private var consoleTabBar: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(language.text("Bảng điều khiển", "Roster Console"))
-                .font(RosterSecondaryChrome.footnote.weight(.semibold))
-                .foregroundStyle(.secondary)
-
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 6) {
-                    ForEach(RosterConsoleTab.allCases) { tab in
-                        tabButton(tab)
-                    }
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        ForEach(Array(RosterConsoleTab.allCases.prefix(3))) { tab in
-                            tabButton(tab)
-                        }
-                    }
-                    HStack(spacing: 6) {
-                        ForEach(Array(RosterConsoleTab.allCases.suffix(3))) { tab in
-                            tabButton(tab)
-                        }
-                    }
-                }
-            }
+    private var sidebar: some View {
+        List(selection: Binding<RosterConsoleTab?>(
+            get: { selection.tab },
+            set: { if let tab = $0 { selection.select(tab) } }
+        )) {
+            Section { rows(RosterConsoleTab.settingsTabs) }
+            Section { rows(RosterConsoleTab.infoTabs) }
         }
-        .padding(.horizontal, RosterSecondaryChrome.contentPadding)
-        .padding(.vertical, 12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RosterSecondaryChrome.cardFill)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(language.text("Bảng điều khiển", "Roster Console"))
+        .listStyle(.sidebar)
+        .frame(width: RosterSecondaryChrome.sidebarWidth)
+    }
+
+    private func rows(_ tabs: [RosterConsoleTab]) -> some View {
+        ForEach(tabs) { tab in
+            Label(tab.title(in: language), systemImage: tab.systemImage).tag(tab)
+        }
     }
 
     @ViewBuilder
-    private func tabButton(_ tab: RosterConsoleTab) -> some View {
-        let isSelected = selection.tab == tab
-        Button {
-            PrismTheme.triggerHaptic()
-            selection.select(tab)
-        } label: {
-            Label(tab.title(in: language), systemImage: tab.systemImage)
-                .font(RosterSecondaryChrome.footnote.weight(isSelected ? .semibold : .regular))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .frame(maxWidth: .infinity)
-                .background(
-                    isSelected ? Color.accentColor.opacity(0.16) : Color.clear,
-                    in: Capsule()
-                )
-                .foregroundStyle(isSelected ? .primary : .secondary)
+    private var banners: some View {
+        if let toast = store.toast {
+            RosterToastBanner(toast: toast) { store.toast = nil }
+            Divider()
         }
-        .buttonStyle(.plain)
-        .pointingHandCursor()
-        .help(tab.title(in: language))
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        if let warning = store.statusWarnings.first {
+            RosterToastBanner(
+                toast: RosterToast(text: warning, kind: .failure),
+                dismiss: { store.dismissStatusWarnings() }
+            )
+            Divider()
+        }
     }
 
     @ViewBuilder
     private var tabContent: some View {
         switch selection.tab {
-        case .settings:
-            AutomationSettingsView()
-                .environmentObject(store)
-                .environmentObject(language)
-        case .operations:
-            OperationsView()
-                .environmentObject(store)
-                .environmentObject(language)
-        case .about:
-            AboutView()
-                .environmentObject(language)
-        case .exportBackup:
-            BackupTransferPane(operation: .export)
-                .environmentObject(store)
-                .environmentObject(language)
-        case .importBackup:
-            BackupTransferPane(operation: .import)
-                .environmentObject(store)
-                .environmentObject(language)
+        case .settings: GeneralSettingsPane()
+        case .menuBar: MenuBarSettingsPane()
+        case .automation: AutomationSettingsPane()
+        case .backup: BackupSettingsPane(operation: $selection.backupOperation)
+        case .operations: OperationsView()
+        case .about: AboutView()
         }
     }
 }
@@ -155,10 +110,10 @@ struct RosterConsoleOpenBridge: ViewModifier {
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: .exportBackup)) { _ in
-                RosterConsolePresenter.request(.exportBackup)
+                RosterConsolePresenter.requestBackup(.export)
             }
             .onReceive(NotificationCenter.default.publisher(for: .importBackup)) { _ in
-                RosterConsolePresenter.request(.importBackup)
+                RosterConsolePresenter.requestBackup(.import)
             }
     }
 }

@@ -79,9 +79,9 @@ enum MenuBarDisplayStyle: String, CaseIterable, Identifiable {
     func title(in language: AppLanguage) -> String {
         switch self {
         case .dualPercent:
-            return language == .vietnamese ? "5h & Tuần %" : "5h & Weekly %"
+            return language == .vietnamese ? "Quota 5 giờ và tuần" : "5-hour and weekly quota"
         case .primaryPercent:
-            return language == .vietnamese ? "Chỉ %" : "Primary %"
+            return language == .vietnamese ? "Quota 5 giờ" : "5-hour quota"
         case .iconOnly:
             return language == .vietnamese ? "Chỉ biểu tượng" : "Icon only"
         }

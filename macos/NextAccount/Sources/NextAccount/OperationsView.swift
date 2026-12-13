@@ -115,7 +115,7 @@ struct OperationsView: View {
                     opsChip(language.text("Dự phòng \(banked)", "Banked \(banked)"), tint: PrismTheme.warning)
                 }
                 if deferred > 0 {
-                    opsChip(language.text("Chưa xác minh \(deferred)", "Unverified \(deferred)"), tint: PrismTheme.textSecondary)
+                    opsChip(language.text("Chưa xác minh \(deferred)", "Unverified \(deferred)"), tint: .secondary)
                 }
             }
             Text(language.text(

@@ -254,10 +254,10 @@ struct CodexRosterApp: App {
             }
             CommandGroup(after: .newItem) {
                 Button(language.text("Xuất bản sao lưu…", "Export backup…")) {
-                    RosterConsolePresenter.request(.exportBackup)
+                    RosterConsolePresenter.requestBackup(.export)
                 }
                 Button(language.text("Nhập bản sao lưu…", "Import backup…")) {
-                    RosterConsolePresenter.request(.importBackup)
+                    RosterConsolePresenter.requestBackup(.import)
                 }
             }
             CommandGroup(after: .toolbar) {
@@ -1696,7 +1696,7 @@ struct MenuBarView: View {
             openOperations: { RosterConsolePresenter.request(.operations) },
             openAddAccountFlow: { NotificationCenter.default.post(name: .showAddAccount, object: nil) },
             openReloginFlow: openReloginFlow,
-            openBackupFlow: { RosterConsolePresenter.request($0 == .export ? .exportBackup : .importBackup) },
+            openBackupFlow: { RosterConsolePresenter.requestBackup($0) },
             openEditAccount: { NotificationCenter.default.post(name: .editAccount, object: $0.id.uuidString) },
             openAbout: { RosterConsolePresenter.request(.about) }
         )
@@ -1780,13 +1780,6 @@ struct AboutView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .layoutPriority(1)
                 }
-
-                LanguagePreferencePicker()
-                    .padding(14)
-                    .background(
-                        RosterSecondaryChrome.cardFill,
-                        in: RoundedRectangle(cornerRadius: RosterSecondaryChrome.cardRadius)
-                    )
 
                 HStack(spacing: 10) {
                     AboutMetric(icon: "lock.shield.fill", title: "Local-first", detail: language.text("Dữ liệu ở trên Mac", "Data stays on this Mac"))

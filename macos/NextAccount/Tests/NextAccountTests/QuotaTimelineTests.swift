@@ -131,3 +131,26 @@ private func segment(_ start: Double, _ end: Double, _ from: Double, _ to: Doubl
     let mixed = [person("a@x.invalid", "Team"), person("b@x.invalid", "Team"), person("b@x.invalid", "Free")]
     #expect(mixed.map { RosterNames.resolve(mixed)[$0.id] } == ["a, Team", "b, Team", "b, Free"])
 }
+
+@Test func menuBarIconFollowsTheNextFiveHours() {
+    #expect(QuotaTimeline.hourLevels(for: account("a", five: 20, fiveReset: 2), now: now) == [0.2, 0.2, 1, 1, 1])
+    #expect(QuotaTimeline.hourLevels(for: account("b", five: 0, fiveReset: 0.5), now: now) == [0, 1, 1, 1, 1])
+    #expect(QuotaTimeline.hourLevels(for: account("c", five: 100, week: 0), now: now) == [0, 0, 0, 0, 0])
+    #expect(QuotaTimeline.hourLevels(for: account("d", five: nil, week: nil), now: now) == nil)
+    #expect(QuotaTimeline.hourLevels(for: account("e", error: "login required"), now: now) == nil)
+}
+
+@Test func menuBarTitleSaysWhenQuotaReturnsInsteadOfZero() {
+    func format(_ account: SavedAccount, _ style: MenuBarDisplayStyle = .dualPercent, clock: Bool = true) -> MenuBarStatusFormatter.Output {
+        MenuBarStatusFormatter.format(
+            snapshot: MenuBarQuotaSnapshot(codex: account, now: now), style: style,
+            openAIIssue: false, resetAsClock: clock, language: .english
+        )
+    }
+    let out = account("a", five: 0, fiveReset: 2)
+    #expect(format(out).title.hasPrefix("back ") && format(out).detail.isEmpty)
+    #expect(format(out, clock: false).title.hasPrefix("back in "))
+    #expect(format(out, .iconOnly).title.isEmpty)
+    let credits = UsageCredits(hasCredits: true, unlimited: true, balance: "", creditLimit: nil)
+    #expect(format(account("b", five: 0, credits: credits)).title == "credits")
+}

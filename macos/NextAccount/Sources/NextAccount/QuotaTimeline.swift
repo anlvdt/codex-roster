@@ -96,6 +96,24 @@ enum QuotaTimeline {
         return .segments(segments)
     }
 
+    /// Remaining quota at the start of each of the next five hours. Nil when the
+    /// reading cannot be trusted or there is nothing to draw.
+    static func hourLevels(for account: SavedAccount, now: Date, emptyAt: Date? = nil) -> [Double]? {
+        switch lane(for: account, now: now, emptyAt: emptyAt) {
+        case .message(.weekOut), .message(.out), .message(.onCredits):
+            return Array(repeating: 0, count: 5)
+        case .message:
+            return nil
+        case .segments(let segments):
+            return (0..<5).map { hour in
+                let position = Double(hour) / 5
+                guard let segment = segments.last(where: { $0.start <= position && position < $0.end }) else { return 0 }
+                let progress = (position - segment.start) / (segment.end - segment.start)
+                return segment.from + (segment.to - segment.from) * progress
+            }
+        }
+    }
+
     /// Whole hours worth labelling, leaving room for the "Now" label.
     static func hourTicks(now: Date, calendar: Calendar = .current) -> [Date] {
         guard let first = calendar.nextDate(

@@ -60,11 +60,18 @@ struct MenuBarQuotaSnapshot {
     let requiresLogin: Bool
     let verification: MenuBarQuotaVerification
     let fetchedAt: Date?
+    let hourLevels: [Double]?
+    /// Set while the account has no quota left and the return time is known.
+    let backAt: Date?
+    let isOnCredits: Bool
 
     /// Treat usage older than this as stale.
     static let staleAfterSeconds: TimeInterval = 10 * 60
 
-    init(codex account: SavedAccount?, now: Date = .now) {
+    init(codex account: SavedAccount?, emptyAt: Date? = nil, now: Date = .now) {
+        hourLevels = account.flatMap { QuotaTimeline.hourLevels(for: $0, now: now, emptyAt: emptyAt) }
+        isOnCredits = account.map { QuotaTimeline.lane(for: $0, now: now) == .message(.onCredits) } ?? false
+        backAt = isOnCredits ? nil : account.flatMap { QuotaTimeline.recoveryDate(of: $0, now: now) }
         providerName = "Codex"
         fivePercent = account?.usage?.fiveHour?.displayRemainingPercent
         weekPercent = account?.usage?.weekly?.displayRemainingPercent
@@ -94,7 +101,9 @@ struct MenuBarQuotaSnapshot {
 enum MenuBarStatusFormatter {
     struct Output: Equatable {
         var title: String
-        var symbolName: String
+        /// Weekly quota, set smaller next to the title.
+        var detail: String
+        var icon: MenuBarStatusIcon
         var tooltip: String
     }
 
@@ -105,34 +114,31 @@ enum MenuBarStatusFormatter {
         resetAsClock: Bool,
         language: AppLanguage
     ) -> Output {
-        let title: String = {
-            switch style {
-            case .iconOnly:
-                return ""
-            case .primaryPercent:
-                guard let five = snapshot.fivePercent else { return "—" }
-                return "\(five)%"
-            case .dualPercent:
-                let primary = "\(snapshot.primaryLabel.lowercased()) \(snapshot.fivePercent.map { "\($0)%" } ?? "—")"
-                if snapshot.showsWeekly {
-                    let wkLabel = language == .vietnamese ? "tuần" : "7d"
-                    let wkValue = snapshot.weekPercent.map { "\($0)%" } ?? "—"
-                    return "\(primary) · \(wkLabel) \(wkValue)"
-                }
-                return primary
-            }
-        }()
+        let title: String
+        if style == .iconOnly {
+            title = ""
+        } else if snapshot.isOnCredits {
+            title = language == .vietnamese ? "tín dụng" : "credits"
+        } else if let back = snapshot.backAt {
+            // "0%" answers nothing; when it comes back does.
+            let time = ResetClockFormat.compact(back, asClock: resetAsClock, language: language)
+            title = resetAsClock
+                ? (language == .vietnamese ? "có lại \(time)" : "back \(time)")
+                : (language == .vietnamese ? "có lại sau \(time.lowercased())" : "back in \(time.lowercased())")
+        } else {
+            title = snapshot.fivePercent.map { "\($0)%" } ?? "—"
+        }
 
-        let exhausted = snapshot.fivePercent == 0 || (snapshot.showsWeekly && snapshot.weekPercent == 0)
-        let symbolName: String = {
-            if openAIIssue || snapshot.requiresLogin || exhausted {
-                return "exclamationmark.triangle.fill"
-            }
-            if snapshot.fivePercent != nil {
-                return "bolt.circle.fill"
-            }
-            return "gauge.with.dots.needle.50percent"
-        }()
+        let detail: String
+        if style == .dualPercent, snapshot.showsWeekly, snapshot.backAt == nil, let week = snapshot.weekPercent {
+            detail = (language == .vietnamese ? "tuần " : "wk ") + "\(week)%"
+        } else {
+            detail = ""
+        }
+
+        let icon: MenuBarStatusIcon = openAIIssue || snapshot.requiresLogin
+            ? .warning
+            : snapshot.hourLevels.map { .hours($0) } ?? .unknown
 
         var lines: [String] = []
         if let name = snapshot.displayName {
@@ -170,7 +176,8 @@ enum MenuBarStatusFormatter {
 
         return Output(
             title: title,
-            symbolName: symbolName,
+            detail: detail,
+            icon: icon,
             tooltip: lines.joined(separator: "\n")
         )
     }

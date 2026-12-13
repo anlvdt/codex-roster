@@ -18,7 +18,7 @@ enum RosterWindowSurface {
 
     /// SwiftUI `Window(title:)` freezes the first-evaluated string; keep AppKit in sync.
     static func consoleWindowTitle() -> String {
-        AppLanguage.text("Bảng điều khiển", "Roster Console")
+        AppLanguage.text("Cài đặt Codex Roster", "Codex Roster Settings")
     }
 
     static func syncConsoleWindowTitle(_ title: String? = nil) {

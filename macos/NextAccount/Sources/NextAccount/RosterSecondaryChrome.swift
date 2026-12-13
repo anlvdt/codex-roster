@@ -3,8 +3,8 @@ import SwiftUI
 /// Shared sizing and type scale for the secondary console (Settings / Operations / About / Backup).
 /// Keep every tab on the same ladder so Operations metrics do not out-shout Settings copy.
 enum RosterSecondaryChrome {
-    static let consoleWidth: CGFloat = 720
-    static let consoleHeight: CGFloat = 780
+    static let consoleWidth: CGFloat = 780
+    static let consoleHeight: CGFloat = 620
     /// Legacy aliases kept so older call sites / previews still compile.
     static let windowWidth: CGFloat = consoleWidth
     static let settingsHeight: CGFloat = consoleHeight
@@ -12,6 +12,9 @@ enum RosterSecondaryChrome {
     static let operationsHeight: CGFloat = consoleHeight
     static let aboutWidth: CGFloat = consoleWidth
     static let aboutHeight: CGFloat = consoleHeight
+    static let consoleMinWidth: CGFloat = 700
+    static let consoleMinHeight: CGFloat = 460
+    static let sidebarWidth: CGFloat = 176
     static let sheetWidth: CGFloat = 540
 
     static let contentPadding: CGFloat = 22
@@ -39,7 +42,7 @@ enum RosterSecondaryChrome {
     /// Emphasized metric figure (token totals) — still close to section size.
     static let metricLarge = Font.system(size: 15, weight: .bold, design: .rounded)
 
-    static let cardFill = AnyShapeStyle(.ultraThinMaterial)
+    static let cardFill = AnyShapeStyle(Color(nsColor: .quaternarySystemFill))
     static let cardRadius: CGFloat = 12
 
     /// Critically damped spring for secondary chrome expand/collapse.
@@ -63,69 +66,49 @@ extension View {
     }
 }
 
-/// Shared language preference control for Settings / About.
-struct LanguagePreferencePicker: View {
-    @EnvironmentObject private var language: LanguageStore
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: RosterSecondaryChrome.blockSpacing) {
-            Text(language.text("Ngôn ngữ", "Language"))
-                .font(RosterSecondaryChrome.section)
-            Picker(selection: $language.preference) {
-                ForEach(LanguagePreference.allCases) { option in
-                    Text(option.pickerLabel(in: language.language)).tag(option)
-                }
-            } label: {
-                EmptyView()
-            }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            Text(language.text(
-                "Theo hệ thống: dùng ngôn ngữ ưu tiên trong Cài đặt Hệ thống → Ngôn ngữ & Vùng.",
-                "System: follows Preferred Languages in System Settings → Language & Region."
-            ))
-            .font(RosterSecondaryChrome.caption)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-}
-
 /// Tabs inside the single secondary console window.
 enum RosterConsoleTab: String, CaseIterable, Identifiable {
     case settings
+    case menuBar
+    case automation
+    case backup
     case operations
     case about
-    case exportBackup
-    case importBackup
 
     var id: String { rawValue }
 
     static let windowID = "roster-console"
 
+    /// Settings first, then the two informational panes.
+    static let settingsTabs: [Self] = [.settings, .menuBar, .automation, .backup]
+    static let infoTabs: [Self] = [.operations, .about]
+
     @MainActor
     func title(in language: LanguageStore) -> String {
         switch self {
         case .settings:
-            language.text("Cài đặt", "Settings")
+            language.text("Chung", "General")
+        case .menuBar:
+            language.text("Thanh menu", "Menu bar")
+        case .automation:
+            language.text("Tự động", "Automation")
+        case .backup:
+            language.text("Sao lưu", "Backup")
         case .operations:
             language.text("Vận hành", "Operations")
         case .about:
             language.text("Giới thiệu", "About")
-        case .exportBackup:
-            language.text("Xuất backup", "Export")
-        case .importBackup:
-            language.text("Nhập backup", "Import")
         }
     }
 
     var systemImage: String {
         switch self {
         case .settings: "gearshape"
+        case .menuBar: "menubar.rectangle"
+        case .automation: "arrow.triangle.2.circlepath"
+        case .backup: "externaldrive"
         case .operations: "wrench.and.screwdriver"
         case .about: "info.circle"
-        case .exportBackup: "square.and.arrow.up"
-        case .importBackup: "square.and.arrow.down"
         }
     }
 }
@@ -136,6 +119,7 @@ final class RosterConsoleSelection: ObservableObject {
     static let shared = RosterConsoleSelection()
 
     @Published var tab: RosterConsoleTab = .settings
+    @Published var backupOperation: BackupOperation = .export
 
     func select(_ tab: RosterConsoleTab) {
         self.tab = tab
@@ -161,6 +145,11 @@ enum RosterConsolePresenter {
         } else {
             NotificationCenter.default.post(name: .openRosterConsole, object: tab.rawValue)
         }
+    }
+
+    static func requestBackup(_ operation: BackupOperation) {
+        RosterConsoleSelection.shared.backupOperation = operation
+        request(.backup)
     }
 
     /// For Commands / menu actions that lack `OpenWindowAction`.

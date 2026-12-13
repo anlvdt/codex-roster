@@ -300,6 +300,13 @@ enum NextAction {
         return false
     }
 
+    var isBankedResetAdvice: Bool {
+        switch self {
+        case .redeemBankedReset, .preferWaitOverBankedReset: true
+        default: false
+        }
+    }
+
     /// Priority order: being blocked *right now* outranks housekeeping on other
     /// accounts, so an exhausted live session is resolved before sign-ins.
     @MainActor

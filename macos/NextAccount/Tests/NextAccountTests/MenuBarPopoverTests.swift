@@ -153,18 +153,14 @@ private func menuBarTestAccount(
     #expect(byPlan.map(\.email) == ["later@example.invalid", "soon@example.invalid"])
 }
 
-@Test func menuBarLayoutSizesColumnsAndHeightsPredictably() {
-    #expect(MenuBarRosterLayout.popoverWidth(expanded: false) == 480)
-    #expect(MenuBarRosterLayout.popoverWidth(expanded: true) == 780)
-    #expect(MenuBarRosterLayout.columnCount(expanded: false) == 1)
-    #expect(MenuBarRosterLayout.columnCount(expanded: true) == 2)
-    #expect(MenuBarRosterLayout.columnRanges(accountCount: 15, columns: 3) == [0..<5, 5..<10, 10..<15])
-
-    let sections = [3, 5, 7]
-    let full = MenuBarRosterLayout.rosterGridHeight(sectionCounts: sections, expanded: true, maximumHeight: 1000)
-    #expect(!MenuBarRosterLayout.needsRosterScroll(sectionCounts: sections, expanded: true, maximumHeight: full))
-    #expect(MenuBarRosterLayout.needsRosterScroll(sectionCounts: sections, expanded: true, maximumHeight: full - 1))
-    #expect(MenuBarRosterLayout.rosterGridHeight(sectionCounts: [100], expanded: true, maximumHeight: 700) == 700)
+@Test func menuBarListHeightFollowsContentUpToItsLimit() {
+    #expect(MenuBarRosterLayout.popoverWidth(expanded: false) < MenuBarRosterLayout.popoverWidth(expanded: true))
+    // Two sections, three rows, one of them open.
+    #expect(MenuBarRosterLayout.listHeight(sectionCounts: [1, 2], expanded: false, availableHeight: 900) == 152)
+    #expect(MenuBarRosterLayout.listHeight(sectionCounts: [1, 2], hasOpenRow: true, expanded: false, availableHeight: 900) == 198)
+    #expect(MenuBarRosterLayout.listHeight(sectionCounts: [100], expanded: false, availableHeight: 900) == MenuBarRosterLayout.collapsedListHeight)
+    #expect(MenuBarRosterLayout.listHeight(sectionCounts: [100], expanded: true, availableHeight: 900) == 900)
+    #expect(MenuBarRosterLayout.listHeight(sectionCounts: [100], expanded: false, availableHeight: 200) == 200)
 }
 
 @Test func menuBarDisplayedRosterSearchMatchesNameEmailPlanAndWorkspace() {

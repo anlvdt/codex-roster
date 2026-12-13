@@ -5605,151 +5605,45 @@ func accountSortIsOrderedByWeeklyQuota(_ left: SavedAccount, _ right: SavedAccou
     left.switchQuotaScore > right.switchQuotaScore
 }
 
-/// Shared menu-bar popover roster sizing: 1 column in compact mode, 2 columns when expanded.
+/// Menu-bar popover sizing. Only the list needs arithmetic: everything around it
+/// sizes itself and the popover follows the SwiftUI content.
 enum MenuBarRosterLayout {
     static let compactWidth: CGFloat = 480
-    static let expandedWidth: CGFloat = 780
-    static let collapsedRosterHeight: CGFloat = 342
-    static let nextActionCaptionHeight: CGFloat = 24
-    static let deckHorizontalInset: CGFloat = 12
-    static let deckTopInset: CGFloat = 10
-    static let deckBottomInset: CGFloat = 8
-    static let switchboardHeaderHeight: CGFloat = 56
-    static let switchboardTopInset: CGFloat = 2
-    static let switchboardBottomInset: CGFloat = 2
-    static let switchboardContentSpacing: CGFloat = 6
-    static let switchboardHorizontalInset: CGFloat = 0
-    static let deckSectionSpacing: CGFloat = 8
-    static let rowHeight: CGFloat = 64
-    static let sectionHeaderHeight: CGFloat = 18
-    static let sectionHeaderTopGap: CGFloat = 4
-    static let rowSpacing: CGFloat = 6
-    static let gridVerticalPadding: CGFloat = 4
-    static let columnSpacing: CGFloat = 10
+    static let expandedWidth: CGFloat = 640
+    static let rowHeight: CGFloat = 32
+    static let rowDetailHeight: CGFloat = 46
+    static let sectionHeaderHeight: CGFloat = 28
+    static let collapsedListHeight: CGFloat = 396
+    /// Everything around the list at its tallest: two-line headline, notice, open active row, search.
+    static let chromeHeight: CGFloat = 340
     static let rosterExpandedKey = "codex_roster_menubar_roster_expanded"
-
-    /// Header + active quota card + automation/telemetry card + footer chrome.
-    static let fixedChromeHeight: CGFloat = 246
-    static let quotaRunwayExtraHeight: CGFloat = 28
 
     static func popoverWidth(expanded: Bool) -> CGFloat {
         expanded ? expandedWidth : compactWidth
     }
 
-    static var availableRosterHeight: CGFloat {
-        let screen = NSScreen.main ?? NSScreen.screens.first
-        let visibleHeight = screen?.visibleFrame.height ?? 820
-        let maxPopover = max(420, visibleHeight - 48)
-        let chrome = fixedChromeHeight + deckTopInset + deckBottomInset + deckSectionSpacing * 3
-            + switchboardHeaderHeight + switchboardTopInset + switchboardBottomInset
-            + switchboardContentSpacing + nextActionCaptionHeight
-        return max(rowHeight + gridVerticalPadding, maxPopover - chrome)
+    static var availableListHeight: CGFloat {
+        let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.height ?? 820
+        return max(rowHeight * 4, visible - 48 - chromeHeight)
     }
 
-    /// Plan-band section sizes in switchboard display order (non-empty only).
-    static func planSectionAccountCounts(from accounts: [SavedAccount]) -> [Int] {
-        let groupOrder = ["pro", "plus", "business", "team", "enterprise", "edu", "other", "free"]
-        let grouped = Dictionary(grouping: accounts, by: \.planGroupKey)
-        return groupOrder.compactMap { key in
-            guard let list = grouped[key], !list.isEmpty else { return nil }
-            return list.count
-        }
-    }
-
-    /// Contiguous slices: read down a column, then continue in the next one.
-    static func columnRanges(accountCount: Int, columns: Int) -> [Range<Int>] {
-        let count = max(0, accountCount)
-        let cols = max(1, columns)
-        let rows = max(1, (count + cols - 1) / cols)
-        return (0..<cols).map { column in
-            let start = min(count, column * rows)
-            return start..<min(count, start + rows)
-        }
-    }
-
-    /// Section fragments in each column, including continued groups.
-    static func columnSectionCounts(sectionCounts: [Int], columns: Int) -> [[Int]] {
+    static func contentHeight(sectionCounts: [Int], hasOpenRow: Bool = false) -> CGFloat {
         let counts = sectionCounts.filter { $0 > 0 }
-        return columnRanges(accountCount: counts.reduce(0, +), columns: columns).map { range in
-            var offset = 0
-            return counts.compactMap { count in
-                defer { offset += count }
-                let overlap = min(range.upperBound, offset + count) - max(range.lowerBound, offset)
-                return overlap > 0 ? overlap : nil
-            }
-        }
+        return CGFloat(counts.count) * sectionHeaderHeight
+            + CGFloat(counts.reduce(0, +)) * rowHeight
+            + (hasOpenRow ? rowDetailHeight : 0)
     }
 
-    static func columnCount(expanded: Bool) -> Int {
-        expanded ? 2 : 1
-    }
-
-    static func needsRosterScroll(
+    static func listHeight(
         sectionCounts: [Int],
+        hasOpenRow: Bool = false,
         expanded: Bool,
-        maximumHeight: CGFloat = availableRosterHeight
-    ) -> Bool {
-        guard expanded else { return true }
-        return rosterGridHeight(sectionCounts: sectionCounts, expanded: true, maximumHeight: .greatestFiniteMagnitude) > maximumHeight
-    }
-
-    static func rosterGridHeight(
-        sectionCounts: [Int],
-        expanded: Bool,
-        maximumHeight: CGFloat = availableRosterHeight
+        availableHeight: CGFloat = availableListHeight
     ) -> CGFloat {
-        guard expanded else {
-            let total = sectionCounts.reduce(0) { $0 + max(0, $1) }
-            if total == 0 {
-                return rowHeight + gridVerticalPadding + 20
-            }
-            let full = rosterGridHeight(sectionCounts: sectionCounts, expanded: true, columnsOverride: 1, maximumHeight: .greatestFiniteMagnitude)
-            return min(full, collapsedRosterHeight)
-        }
-        return rosterGridHeight(
-            sectionCounts: sectionCounts,
-            expanded: true,
-            columnsOverride: columnCount(expanded: true),
-            maximumHeight: maximumHeight
+        min(
+            contentHeight(sectionCounts: sectionCounts, hasOpenRow: hasOpenRow),
+            expanded ? availableHeight : min(collapsedListHeight, availableHeight)
         )
-    }
-
-    private static func rosterGridHeight(
-        sectionCounts: [Int],
-        expanded: Bool,
-        columnsOverride: Int,
-        maximumHeight: CGFloat
-    ) -> CGFloat {
-        _ = expanded
-        let showHeaders = sectionCounts.filter { $0 > 0 }.count > 1
-        let heights = columnSectionCounts(sectionCounts: sectionCounts, columns: columnsOverride).map { counts in
-            let headers = showHeaders ? counts.count : 0
-            let rows = counts.reduce(0, +)
-            return CGFloat(headers) * sectionHeaderHeight
-                + CGFloat(max(0, headers - 1)) * sectionHeaderTopGap
-                + CGFloat(rows) * rowHeight
-                + CGFloat(max(0, headers + rows - 1)) * rowSpacing
-                + gridVerticalPadding
-        }
-        let contentHeight = max(rowHeight + gridVerticalPadding, heights.max() ?? 0)
-        return min(contentHeight, max(0, maximumHeight))
-    }
-
-    static func deckHeight(
-        sectionCounts: [Int],
-        expanded: Bool,
-        hasNextActionCaption: Bool = false,
-        hasQuotaRunway: Bool = false
-    ) -> CGFloat {
-        let grid = rosterGridHeight(sectionCounts: sectionCounts, expanded: expanded)
-        let caption = hasNextActionCaption ? (nextActionCaptionHeight + deckSectionSpacing) : 0
-        let runway = hasQuotaRunway ? quotaRunwayExtraHeight : 0
-        return fixedChromeHeight
-            + runway
-            + deckTopInset + deckBottomInset + deckSectionSpacing * 2
-            + switchboardHeaderHeight + switchboardTopInset + switchboardBottomInset + switchboardContentSpacing
-            + caption
-            + grid
     }
 }
 

@@ -117,7 +117,6 @@ fn capture(root: &Path, expected: Uuid) -> Result<DesktopProfile> {
     let mut statement = db.prepare(&format!("SELECT * FROM cookies WHERE {COOKIE_FILTER}"))?;
     let columns = statement
         .column_names()
-        .iter()
         .map(|s| s.to_string())
         .collect::<Vec<_>>();
     let mut rows = statement.query([])?;
@@ -228,7 +227,6 @@ fn restore(root: &Path, profile: &DesktopProfile, expected: Uuid) -> Result<()> 
         let statement = db.prepare("SELECT * FROM cookies LIMIT 0")?;
         statement
             .column_names()
-            .iter()
             .map(|s| s.to_string())
             .collect::<Vec<_>>()
     };

@@ -1,37 +1,15 @@
 import AppKit
 import SwiftUI
 
-extension Notification.Name {
-    /// Collapse the notch panel so utility windows are not covered by `.statusBar`.
-    static let collapseNotchPanel = Notification.Name("codexRoster.collapseNotchPanel")
-}
-
-/// Presentation helpers so Settings / About / sheets sit above the notch panel.
+/// Presentation helpers for secondary console and utility windows.
 @MainActor
 enum RosterWindowSurface {
-    /// Notch uses `.statusBar` (25). Utility windows must be strictly higher.
-    static let aboveNotch = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
-
-    /// Open/elevate a named SwiftUI `Window` above the notch and collapse the panel first.
-    static func presentNamedWindow(id: String) {
-        NotificationCenter.default.post(name: .collapseNotchPanel, object: nil)
-        NSApplication.shared.activate(ignoringOtherApps: true)
-        elevateNamedWindow(id: id)
-        DispatchQueue.main.async {
-            elevateNamedWindow(id: id)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-            elevateNamedWindow(id: id)
-        }
-    }
-
     static func elevateNamedWindow(id: String) {
         for window in NSApplication.shared.windows where window.identifier?.rawValue == id {
-            guard window.identifier?.rawValue != "notch" else { continue }
             if id == RosterConsoleTab.windowID {
                 window.title = consoleWindowTitle()
             }
-            window.level = aboveNotch
+            window.level = .normal
             window.collectionBehavior.insert([.moveToActiveSpace, .fullScreenAuxiliary])
             window.makeKeyAndOrderFront(nil)
             window.orderFrontRegardless()
@@ -50,18 +28,15 @@ enum RosterWindowSurface {
         }
     }
 
-    /// Elevate a sheet / child window that was presented from the notch host.
     static func elevatePresentedWindow(_ window: NSWindow?) {
         guard let window else { return }
-        if window.identifier?.rawValue == "notch" { return }
-        window.level = aboveNotch
         window.collectionBehavior.insert([.moveToActiveSpace, .fullScreenAuxiliary])
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
     }
 }
 
-/// Attach to sheet content so the sheet window rises above the `.statusBar` notch.
+/// Attach to sheet/window content so its window activates cleanly.
 struct ElevatePresentedWindow: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         let view = NSView(frame: .zero)
@@ -78,7 +53,7 @@ struct ElevatePresentedWindow: NSViewRepresentable {
     }
 }
 
-/// Keeps a named SwiftUI `Window` chrome title in sync when UI language changes.
+/// Keeps a named window chrome title in sync when UI language changes.
 struct SyncNamedWindowTitle: NSViewRepresentable {
     let title: String
     let windowID: String

@@ -147,8 +147,9 @@ extension Color {
 }
 
 enum AccountSortMode: String, CaseIterable, Identifiable {
-    case planThenQuota
     case quotaThenPlan
+    case planThenQuota
+    case soonestReset
     case name
     case email
 
@@ -156,10 +157,12 @@ enum AccountSortMode: String, CaseIterable, Identifiable {
 
     func title(in language: AppLanguage) -> String {
         switch self {
-        case .planThenQuota:
-            return language == .vietnamese ? "Gói → Quota" : "Plan → Quota"
         case .quotaThenPlan:
             return language == .vietnamese ? "Quota trước → Gói" : "Quota first → Plan"
+        case .planThenQuota:
+            return language == .vietnamese ? "Gói → Quota" : "Plan → Quota"
+        case .soonestReset:
+            return language == .vietnamese ? "Reset sớm nhất" : "Soonest reset"
         case .name:
             return language == .vietnamese ? "Tên hiển thị" : "Display name"
         case .email:
@@ -327,24 +330,17 @@ final class AccountStore: ObservableObject {
     @Published private(set) var autoSwitchState: AutoSwitchState?
     @Published private(set) var isCheckingAutoSwitch = false
     @Published private(set) var launchAtLoginEnabled: Bool
-    @Published private(set) var notchPanelEnabled: Bool
     @Published private(set) var backupStatusMessage: String?
-    @Published private(set) var isWorking = false
+    @Published var isWorking = false
     @Published private(set) var isSwitching = false
     @Published private(set) var isLoadingTokenUsage = false
     @Published private(set) var isLoadingResetOutlook = false
     @Published private(set) var isLoadingOpenAIStatus = false
     @Published private(set) var isRefreshingQuotaInBackground = false
-    /// True once the first roster load has completed. The UI must not show the
-    /// "no saved accounts" empty state while the first load is still in flight
-    /// (audit FLOW-8).
     @Published private(set) var hasLoadedAccounts = false
-    /// True when the first roster load failed. The deck shows a retry row
-    /// instead of an endless "loading" spinner (review finding 9).
     @Published private(set) var didFailInitialLoad = false
-    /// Non-fatal warnings reported by `status --json`.
     @Published private(set) var statusWarnings: [String] = []
-    @Published private(set) var lastQuotaRefreshAt: Date?
+    @Published var lastQuotaRefreshAt: Date?
     @Published private(set) var accountSortMode: AccountSortMode
     @Published private(set) var newAccountLoginState: NewAccountLoginState = .idle
     @Published private(set) var isPendingLogin = false
@@ -378,7 +374,7 @@ final class AccountStore: ObservableObject {
         }
     }
 
-    private let cli = AccountHubCLI()
+    let cli = AccountHubCLI()
     private let archivedAccountsMigrationKeys = ["codexRoster.archivedAccountIDs", "accountHub.archivedAccountIDs"]
     private var legacyArchivedAccountIDs: Set<UUID>
     private let legacyAutoSwitchWhenExhaustedKey = "codexRoster.autoSwitchWhenExhausted"
@@ -388,7 +384,6 @@ final class AccountStore: ObservableObject {
     private let accountSortModeKey = "codexRoster.accountSortMode"
     /// One-shot migration: force quota-first so users actually see remaining-quota order.
     private let accountSortModeV2Key = "codexRoster.accountSortMode.v2"
-    private let notchPanelEnabledKey = "codexRoster.notchPanelEnabled"
     private var autoSwitchTask: Task<Void, Never>?
     private var quotaRefreshTask: Task<Void, Never>?
     private var vibeUsageTask: Task<Void, Never>?
@@ -421,6 +416,7 @@ final class AccountStore: ObservableObject {
     private var isEnrollOnlyLogin = false
     private var enrollOnlyCodexHome: URL?
     private var expectedReloginEmail: String?
+    private var expectedReloginWorkspaceId: String?
     private var newAccountLoginWatchTask: Task<Void, Never>?
     /// Desktop apps to reopen after an interactive `codex login` finishes.
     /// Set when we close ChatGPT Desktop to free the fixed login port.
@@ -441,9 +437,6 @@ final class AccountStore: ObservableObject {
         autoSwitchWhenExhausted = false
         autoResumeSession = true
         launchAtLoginEnabled = LaunchAtLogin.isEnabled
-        notchPanelEnabled = defaults.object(forKey: notchPanelEnabledKey) == nil
-            ? true
-            : defaults.bool(forKey: notchPanelEnabledKey)
         if defaults.bool(forKey: accountSortModeV2Key),
            let raw = defaults.string(forKey: accountSortModeKey),
            let mode = AccountSortMode(rawValue: raw) {
@@ -472,27 +465,48 @@ final class AccountStore: ObservableObject {
         defaults.set(true, forKey: accountSortModeV2Key)
     }
 
-    func setNotchPanelEnabled(_ enabled: Bool) {
-        notchPanelEnabled = enabled
-        UserDefaults.standard.set(enabled, forKey: notchPanelEnabledKey)
+    func sortedAccounts(_ accounts: [SavedAccount]) -> [SavedAccount] {
+        Self.sortAccounts(accounts, mode: accountSortMode)
     }
 
-    func sortedAccounts(_ accounts: [SavedAccount]) -> [SavedAccount] {
+    static func sortAccounts(_ accounts: [SavedAccount], mode: AccountSortMode) -> [SavedAccount] {
         accounts.sorted { left, right in
-            // Display order is weekly-first via switchQuotaScore (weekly×1000+5H;
-            // weekly depleted → -1). Usable-for-switch stays for auto-switch /
-            // Ready triage only — not a primary display key.
-            if left.switchQuotaScore != right.switchQuotaScore {
-                return accountSortIsOrderedByWeeklyQuota(left, right)
-            }
-            switch accountSortMode {
-            case .planThenQuota, .quotaThenPlan:
+            switch mode {
+            case .quotaThenPlan:
+                if left.switchQuotaScore != right.switchQuotaScore {
+                    return accountSortIsOrderedByWeeklyQuota(left, right)
+                }
                 if left.planSortRank != right.planSortRank {
                     return left.planSortRank < right.planSortRank
                 }
                 return left.displayName.localizedCaseInsensitiveCompare(right.displayName) == .orderedAscending
-            case .name:
+            case .planThenQuota:
+                if left.planSortRank != right.planSortRank {
+                    return left.planSortRank < right.planSortRank
+                }
+                if left.switchQuotaScore != right.switchQuotaScore {
+                    return accountSortIsOrderedByWeeklyQuota(left, right)
+                }
                 return left.displayName.localizedCaseInsensitiveCompare(right.displayName) == .orderedAscending
+            case .soonestReset:
+                let leftReset = left.quotaWindowsForSwitch.map(\.resetAt.value).min()
+                let rightReset = right.quotaWindowsForSwitch.map(\.resetAt.value).min()
+                if leftReset != rightReset {
+                    switch (leftReset, rightReset) {
+                    case let (l?, r?): return l < r
+                    case (_?, nil): return true
+                    case (nil, _?): return false
+                    case (nil, nil): break
+                    }
+                }
+                if left.switchQuotaScore != right.switchQuotaScore {
+                    return accountSortIsOrderedByWeeklyQuota(left, right)
+                }
+                return left.displayName.localizedCaseInsensitiveCompare(right.displayName) == .orderedAscending
+            case .name:
+                let cmp = left.displayName.localizedCaseInsensitiveCompare(right.displayName)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return left.email.localizedCaseInsensitiveCompare(right.email) == .orderedAscending
             case .email:
                 return left.email.localizedCaseInsensitiveCompare(right.email) == .orderedAscending
             }
@@ -607,7 +621,8 @@ final class AccountStore: ObservableObject {
 
     func startNewAccountLogin(
         mode: AddAccountMode = .addAndSwitch,
-        credentials: OpenAILoginCredentials
+        credentials: OpenAILoginCredentials? = nil,
+        browserMode: LoginBrowserMode = .isolatedChrome
     ) {
         guard !isBusyForActions, newAccountLoginState != .waiting else { return }
         isInteractiveLoginInProgress = true
@@ -617,11 +632,13 @@ final class AccountStore: ObservableObject {
         run {
             switch mode {
             case .enrollOnly:
-                try await self.beginEnrollOnlyLogin(credentials: credentials)
+                try await self.beginEnrollOnlyLogin(credentials: credentials, browserMode: browserMode)
             case .addAndSwitch:
                 try await self.beginOrResumeAddAccountLogin(
                     expectedEmail: nil,
-                    credentials: credentials
+                    expectedWorkspaceId: nil,
+                    credentials: credentials,
+                    browserMode: browserMode
                 )
             }
         }
@@ -736,7 +753,9 @@ final class AccountStore: ObservableObject {
         run {
             try await self.beginOrResumeAddAccountLogin(
                 expectedEmail: account.email,
-                credentials: nil
+                expectedWorkspaceId: account.workspaceId,
+                credentials: nil,
+                browserMode: .isolatedChrome
             )
         }
         return true
@@ -744,11 +763,17 @@ final class AccountStore: ObservableObject {
 
     private func beginOrResumeAddAccountLogin(
         expectedEmail: String?,
-        credentials: OpenAILoginCredentials?
+        expectedWorkspaceId: String? = nil,
+        credentials: OpenAILoginCredentials?,
+        browserMode: LoginBrowserMode = .isolatedChrome
     ) async throws {
         let addStatus = try await cli.decode(AddAccountStatusOutput.self, arguments: ["add-account-status"])
         if addStatus.active || isAddAccountSession {
-            try await resumePendingLogin(expectedEmail: expectedEmail)
+            try await resumePendingLogin(
+                expectedEmail: expectedEmail,
+                expectedWorkspaceId: expectedWorkspaceId,
+                browserMode: browserMode
+            )
             return
         }
 
@@ -768,8 +793,13 @@ final class AccountStore: ObservableObject {
             isAddAccountSession = true
             isEnrollOnlyLogin = false
             expectedReloginEmail = expectedEmail
+            expectedReloginWorkspaceId = expectedWorkspaceId
             isPendingLogin = true
-            try CodexLoginLauncher.start(codexHome: nil, credentials: credentials) { [weak self] phase in
+            try CodexLoginLauncher.start(
+                codexHome: nil,
+                credentials: credentials,
+                browserMode: browserMode
+            ) { [weak self] phase in
                 self?.loginBrowserPhase = phase
             }
             watchForNewAccount(after: liveStatus.currentAccount)
@@ -791,7 +821,10 @@ final class AccountStore: ObservableObject {
     /// Enroll a new account into the roster without replacing live `~/.codex`
     /// or restarting ChatGPT Desktop. Login writes into an isolated CODEX_HOME;
     /// the resulting auth.json is imported as a snapshot only.
-    private func beginEnrollOnlyLogin(credentials: OpenAILoginCredentials) async throws {
+    private func beginEnrollOnlyLogin(
+        credentials: OpenAILoginCredentials?,
+        browserMode: LoginBrowserMode = .isolatedChrome
+    ) async throws {
         // Fixed OAuth callback ports — cannot free them without quitting Desktop,
         // which this mode forbids. Fail clearly so the user can pick Add & switch.
         if CodexLoginPort.isBusy {
@@ -806,9 +839,14 @@ final class AccountStore: ObservableObject {
         isEnrollOnlyLogin = true
         isAddAccountSession = false
         expectedReloginEmail = nil
+        expectedReloginWorkspaceId = nil
         isPendingLogin = true
         do {
-            try CodexLoginLauncher.start(codexHome: home, credentials: credentials) { [weak self] phase in
+            try CodexLoginLauncher.start(
+                codexHome: home,
+                credentials: credentials,
+                browserMode: browserMode
+            ) { [weak self] phase in
                 self?.loginBrowserPhase = phase
             }
             watchForEnrollOnlyAccount(at: home)
@@ -821,10 +859,15 @@ final class AccountStore: ObservableObject {
         }
     }
 
-    private func resumePendingLogin(expectedEmail: String?) async throws {
+    private func resumePendingLogin(
+        expectedEmail: String?,
+        expectedWorkspaceId: String? = nil,
+        browserMode: LoginBrowserMode = .isolatedChrome
+    ) async throws {
         isAddAccountSession = true
         isEnrollOnlyLogin = false
         expectedReloginEmail = expectedEmail
+        expectedReloginWorkspaceId = expectedWorkspaceId
         isInteractiveLoginInProgress = true
         isPendingLogin = true
         newAccountLoginState = .waiting
@@ -832,7 +875,7 @@ final class AccountStore: ObservableObject {
         let status = try? await cli.decode(StatusOutput.self, arguments: ["status"])
         if let current = status?.currentAccount,
            addStatus.authChanged,
-           expectedEmail.map({ current.email.caseInsensitiveCompare($0) == .orderedSame }) ?? true {
+           Self.identity(current, matchesReloginEmail: expectedEmail, workspaceId: expectedWorkspaceId) {
             if shouldRefuseDuplicateEnrollment(current) {
                 await abortDuplicateEnrollment(current)
                 return
@@ -847,10 +890,33 @@ final class AccountStore: ObservableObject {
             catch { Diagnostics.logFailure("preserve live session before Desktop quit", error) }
             await closeDesktopForLogin()
         }
-        try CodexLoginLauncher.start(codexHome: nil, credentials: nil) { [weak self] phase in
+        try CodexLoginLauncher.start(
+            codexHome: nil,
+            credentials: nil,
+            browserMode: browserMode
+        ) { [weak self] phase in
             self?.loginBrowserPhase = phase
         }
         watchForNewAccount(after: nil)
+    }
+
+    private static func identity(
+        _ identity: AccountIdentity,
+        matchesReloginEmail expectedEmail: String?,
+        workspaceId expectedWorkspaceId: String?
+    ) -> Bool {
+        if let expectedEmail,
+           identity.email.caseInsensitiveCompare(expectedEmail) != .orderedSame {
+            return false
+        }
+        if let expectedWorkspace = expectedWorkspaceId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expectedWorkspace.isEmpty,
+           let currentWorkspace = identity.workspaceId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !currentWorkspace.isEmpty,
+           expectedWorkspace != currentWorkspace {
+            return false
+        }
+        return true
     }
 
     private func watchForNewAccount(after _: AccountIdentity?) {
@@ -877,8 +943,11 @@ final class AccountStore: ObservableObject {
                     continue
                 }
                 guard !Task.isCancelled, case .waiting = self.newAccountLoginState else { return }
-                if let expected = self.expectedReloginEmail,
-                   current.email.caseInsensitiveCompare(expected) != .orderedSame {
+                if !Self.identity(
+                    current,
+                    matchesReloginEmail: self.expectedReloginEmail,
+                    workspaceId: self.expectedReloginWorkspaceId
+                ) {
                     continue
                 }
                 if self.shouldRefuseDuplicateEnrollment(current) {
@@ -944,15 +1013,35 @@ final class AccountStore: ObservableObject {
     /// Relogin of the same email is a credential refresh, not a duplicate enrollment.
     private func shouldRefuseDuplicateEnrollment(_ identity: AccountIdentity) -> Bool {
         if let expected = expectedReloginEmail,
-           identity.email.caseInsensitiveCompare(expected) == .orderedSame {
+           Self.identity(identity, matchesReloginEmail: expected, workspaceId: expectedReloginWorkspaceId) {
             return false
         }
         return existingRosterAccount(matching: identity) != nil
     }
 
-    private func existingRosterAccount(matching identity: AccountIdentity) -> SavedAccount? {
-        accounts.first { account in
-            identity.matches(AccountIdentity(email: account.email, subject: account.subject))
+    func existingRosterAccount(matching identity: AccountIdentity) -> SavedAccount? {
+        if let incomingWorkspace = identity.workspaceId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !incomingWorkspace.isEmpty,
+           let exact = accounts.first(where: { account in
+               account.workspaceId?.trimmingCharacters(in: .whitespacesAndNewlines) == incomingWorkspace
+                   && identity.matches(AccountIdentity(
+                       email: account.email,
+                       subject: account.subject,
+                       workspaceId: account.workspaceId,
+                       workspaceName: account.workspaceName,
+                       planLabel: account.planLabel
+                   ))
+           }) {
+            return exact
+        }
+        return accounts.first { account in
+            identity.matches(AccountIdentity(
+                email: account.email,
+                subject: account.subject,
+                workspaceId: account.workspaceId,
+                workspaceName: account.workspaceName,
+                planLabel: account.planLabel
+            ))
         }
     }
 
@@ -981,10 +1070,10 @@ final class AccountStore: ObservableObject {
             catch { Diagnostics.logFailure("cancel-add-account", error) }
         }
         clearPendingLoginFlags()
-        let email = identity.email
+        let summary = identity.displaySummary
         newAccountLoginState = .failed(AppLanguage.text(
-            "Tài khoản đã có trong danh bạ (\(email)). Không tạo dòng mới và không chuyển tài khoản.",
-            "Account already in roster (\(email)). No new row was created and no switch was performed."
+            "Tài khoản đã có trong danh bạ (\(summary)). Không tạo dòng mới và không chuyển tài khoản.",
+            "Account already in roster (\(summary)). No new row was created and no switch was performed."
         ))
     }
 
@@ -1021,7 +1110,13 @@ final class AccountStore: ObservableObject {
                 "Import succeeded but returned no account."
             ))
         }
-        let identity = AccountIdentity(email: account.email, subject: account.subject)
+        let identity = AccountIdentity(
+            email: account.email,
+            subject: account.subject,
+            workspaceId: account.workspaceId,
+            workspaceName: account.workspaceName,
+            planLabel: account.planLabel
+        )
         guard identity.matches(expectedIdentity) else {
             throw CLIError(AppLanguage.text(
                 "Credential vừa lưu là \(account.email), không khớp \(expectedIdentity.email).",
@@ -1052,9 +1147,13 @@ final class AccountStore: ObservableObject {
         newAccountLoginState = .saved(identity)
         try await load()
         lastQuotaRefreshAt = .now
+        showToast(AppLanguage.text(
+            "Đã thêm \(account.email) vào roster.",
+            "Added \(account.email) to the roster."
+        ))
     }
 
-    private static func makeEnrollOnlyCodexHome() throws -> URL {
+    static func makeEnrollOnlyCodexHome() throws -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         let root = base
@@ -1071,8 +1170,8 @@ final class AccountStore: ObservableObject {
         Diagnostics.removeIfPresent(home, operation: "remove enroll-only Codex home")
     }
 
-    /// Parse email/subject from a Codex auth.json without touching live `~/.codex`.
-    private static func identityFromAuthJSON(_ data: Data) -> AccountIdentity? {
+    /// Parse email/subject/workspace from a Codex auth.json without touching live `~/.codex`.
+    static func identityFromAuthJSON(_ data: Data) -> AccountIdentity? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let tokens = root["tokens"] as? [String: Any],
               let access = tokens["access_token"] as? String, !access.isEmpty,
@@ -1084,7 +1183,99 @@ final class AccountStore: ObservableObject {
             return nil
         }
         let subject = claims["sub"] as? String
-        return AccountIdentity(email: email, subject: subject)
+        let openAIAuth = claims["https://api.openai.com/auth"] as? [String: Any]
+        let planRaw = (openAIAuth?["chatgpt_plan_type"] as? String)?
+            .replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: "_", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let planLabel = normalizePlanLabel(planRaw)
+        let workspaceId = nonEmptyTrimmedString(tokens["account_id"] as? String)
+            ?? nonEmptyTrimmedString(openAIAuth?["chatgpt_account_id"] as? String)
+        let workspaceName = extractWorkspaceName(from: openAIAuth, planLowercased: planRaw)
+        return AccountIdentity(
+            email: email,
+            subject: subject,
+            workspaceId: workspaceId,
+            workspaceName: workspaceName,
+            planLabel: planLabel
+        )
+    }
+
+    private static func normalizePlanLabel(_ normalized: String?) -> String? {
+        guard let normalized, !normalized.isEmpty else { return nil }
+        switch normalized {
+        case "free": return "Free"
+        case "go": return "Go"
+        case "plus": return "Plus"
+        case "pro": return "Pro"
+        case "pro lite": return "Pro Lite"
+        case "team": return "Team"
+        case "business": return "Business"
+        case "enterprise": return "Enterprise"
+        case "edu": return "Edu"
+        default:
+            return normalized.split(whereSeparator: \.isWhitespace)
+                .map { word in
+                    word.prefix(1).uppercased() + word.dropFirst()
+                }
+                .joined(separator: " ")
+        }
+    }
+
+    private static func nonEmptyTrimmedString(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func isWorkspacePlan(_ planLowercased: String?) -> Bool {
+        guard let plan = planLowercased else { return false }
+        return plan == "team" || plan == "business" || plan == "enterprise" || plan == "edu"
+    }
+
+    private static func extractWorkspaceName(
+        from openAIAuth: [String: Any]?,
+        planLowercased: String?
+    ) -> String? {
+        guard let openAIAuth else { return nil }
+        let isTeamPlan = isWorkspacePlan(planLowercased)
+        if let direct = nonEmptyTrimmedString(openAIAuth["workspace_name"] as? String)
+            ?? nonEmptyTrimmedString(openAIAuth["chatgpt_workspace_name"] as? String)
+            ?? nonEmptyTrimmedString(openAIAuth["organization_title"] as? String) {
+            if direct.caseInsensitiveCompare("personal") != .orderedSame || isTeamPlan {
+                return direct
+            }
+            return nil
+        }
+        guard let orgs = openAIAuth["organizations"] as? [[String: Any]] else {
+            return nil
+        }
+        if let defaultTitle = orgs
+            .first(where: { ($0["is_default"] as? Bool) == true })
+            .flatMap({ nonEmptyTrimmedString($0["title"] as? String) }) {
+            if defaultTitle.caseInsensitiveCompare("personal") == .orderedSame && !isTeamPlan {
+                return nil
+            }
+            return defaultTitle
+        }
+        if orgs.count == 1,
+           let onlyTitle = nonEmptyTrimmedString(orgs[0]["title"] as? String) {
+            if onlyTitle.caseInsensitiveCompare("personal") == .orderedSame && !isTeamPlan {
+                return nil
+            }
+            return onlyTitle
+        }
+        if isTeamPlan {
+            let nonPersonal = orgs.compactMap { nonEmptyTrimmedString($0["title"] as? String) }
+                .filter { $0.caseInsensitiveCompare("personal") != .orderedSame }
+            if nonPersonal.count == 1 {
+                return nonPersonal.first
+            }
+        }
+        return nil
     }
 
     private static func decodeJWTPayload(_ token: String) -> [String: Any]? {
@@ -1110,16 +1301,20 @@ final class AccountStore: ObservableObject {
         defer { isWorking = false }
         // Verify the live session email before save so a wrong login cannot upsert another row.
         try await load()
-        guard let currentEmail = status?.currentAccount?.email else {
+        guard let currentIdentity = status?.currentAccount else {
             throw CLIError(AppLanguage.text(
                 "Chưa có phiên Codex sau đăng nhập. Hãy hoàn tất đăng nhập OpenAI trên trình duyệt rồi thử lại.",
                 "No Codex session after sign-in. Finish the OpenAI browser sign-in, then try again."
             ))
         }
-        guard currentEmail.caseInsensitiveCompare(account.email) == .orderedSame else {
+        guard Self.identity(
+            currentIdentity,
+            matchesReloginEmail: account.email,
+            workspaceId: account.workspaceId
+        ) else {
             throw CLIError(AppLanguage.text(
-                "Phiên hiện tại là \(currentEmail), không phải \(account.email). Hãy đăng nhập đúng tài khoản rồi lưu lại.",
-                "The current session is \(currentEmail), not \(account.email). Sign in as that account, then save again."
+                "Phiên hiện tại là \(currentIdentity.displaySummary), không khớp \(account.email). Hãy đăng nhập đúng tài khoản/workspace rồi lưu lại.",
+                "The current session is \(currentIdentity.displaySummary), not \(account.email). Sign in as that account/workspace, then save again."
             ))
         }
         let saveCommand = isAddAccountSession ? "save-added-account" : "save"
@@ -1152,6 +1347,7 @@ final class AccountStore: ObservableObject {
         isAddAccountSession = false
         isEnrollOnlyLogin = false
         expectedReloginEmail = nil
+        expectedReloginWorkspaceId = nil
         isPendingLogin = false
         pendingAddAccountMode = nil
         loginBrowserPhase = nil
@@ -2705,7 +2901,7 @@ final class AccountStore: ObservableObject {
         resetJuice = nil
     }
 
-    private func load() async throws {
+    func load() async throws {
         async let status: StatusOutput = cli.decode(StatusOutput.self, arguments: ["status"])
         async let accounts: AccountListOutput = cli.decode(AccountListOutput.self, arguments: ["list"])
         async let settings: AutoStartUsageWindowsStatus = cli.decode(AutoStartUsageWindowsStatus.self, arguments: ["auto-start-usage-windows"])
@@ -3252,7 +3448,7 @@ final class AccountStore: ObservableObject {
     /// Soft post-login / post-switch AT failure: credential is saved, but the
     /// access token was not yet accepted. Mirror Rust
     /// `usage_error_is_deferred_access_token_refresh`.
-    private static func isDeferredAccessTokenUsageError(_ message: String) -> Bool {
+    static func isDeferredAccessTokenUsageError(_ message: String) -> Bool {
         usageErrorIsDeferredAccessTokenRefresh(message)
     }
 
@@ -3364,7 +3560,7 @@ enum CLILocator {
     }
 }
 
-private struct AccountHubCLI {
+struct AccountHubCLI {
     func decode<T: Decodable>(_ type: T.Type, arguments: [String]) async throws -> T {
         // Idempotent: callers must not pass `--json` themselves, but tolerate it
         // so a stray flag never becomes `cannot be used multiple times`.
@@ -3477,14 +3673,14 @@ private final class PipeCapture: @unchecked Sendable {
     }
 }
 
-private struct CLIError: LocalizedError {
+struct CLIError: LocalizedError {
     let message: String
     init(_ message: String) { self.message = message }
     var errorDescription: String? { message }
 }
 
 @MainActor
-private enum CodexLoginLauncher {
+enum CodexLoginLauncher {
     private static var process: Process?
     private static var chromeSession: ChromePrivateLoginSession?
     private static var outputPipe: Pipe?
@@ -3501,14 +3697,11 @@ private enum CodexLoginLauncher {
     static func start(
         codexHome: URL?,
         credentials: OpenAILoginCredentials?,
+        autoOpenPhoneCdk: Bool = true,
+        browserMode: LoginBrowserMode = .isolatedChrome,
         onPhase: ((String?) -> Void)? = nil
     ) throws {
         stop()
-        let chrome = try ChromePrivateLoginSession.begin(credentials: credentials)
-        chrome.onPhase = onPhase
-        chrome.startWatching()
-        chromeSession = chrome
-
         let login = Process()
         if let executable = resolvedCodexExecutable() {
             login.executableURL = URL(fileURLWithPath: executable)
@@ -3519,30 +3712,57 @@ private enum CodexLoginLauncher {
         }
         login.currentDirectoryURL = FileManager.default.temporaryDirectory
         var environment = ProcessInfo.processInfo.environment
-        let path = environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
-        environment["PATH"] = "\(chrome.pathPrefix):\(path)"
-        environment["BROWSER"] = chrome.openInterceptorDirectory.appendingPathComponent("open").path
+        let shouldUseIsolatedChrome = browserMode == .isolatedChrome || credentials?.isReadyToStart == true
+        let outputPipeHandle: Pipe?
+        if shouldUseIsolatedChrome {
+            let chrome = try ChromePrivateLoginSession.begin(
+                credentials: credentials,
+                autoOpenPhoneCdk: autoOpenPhoneCdk
+            )
+            chrome.onPhase = onPhase
+            chrome.startWatching()
+            chromeSession = chrome
+            let path = environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+            environment["PATH"] = "\(chrome.pathPrefix):\(path)"
+            environment["BROWSER"] = chrome.openInterceptorDirectory.appendingPathComponent("open").path
+            let pipe = Pipe()
+            outputPipe = pipe
+            login.standardOutput = pipe
+            login.standardError = pipe
+            pipe.fileHandleForReading.readabilityHandler = { handle in
+                let data = handle.availableData
+                guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
+                for token in text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }) {
+                    let value = String(token).trimmingCharacters(in: CharacterSet(charactersIn: "<>()\"'"))
+                    guard TwoFactorLive.isOpenAILoginURL(value) else { continue }
+                    Task { @MainActor in
+                        chrome.noteLoginURL(value)
+                    }
+                }
+            }
+            outputPipeHandle = pipe
+        } else {
+            chromeSession = nil
+            outputPipe = nil
+            outputPipeHandle = nil
+            login.standardOutput = FileHandle.nullDevice
+            login.standardError = FileHandle.nullDevice
+            onPhase?(AppLanguage.text(
+                "Đã mở trình duyệt mặc định — hãy đăng nhập Google / SSO / OpenAI và chọn workspace nếu được hỏi.",
+                "Opened your default browser — sign in with Google / SSO / OpenAI and pick a workspace if prompted."
+            ))
+        }
         if let codexHome {
             environment["CODEX_HOME"] = codexHome.path
         }
         login.environment = environment
-        let pipe = Pipe()
-        outputPipe = pipe
-        login.standardOutput = pipe
-        login.standardError = pipe
-        pipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-            for token in text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }) {
-                let value = String(token).trimmingCharacters(in: CharacterSet(charactersIn: "<>()\"'"))
-                guard TwoFactorLive.isOpenAILoginURL(value) else { continue }
-                Task { @MainActor in
-                    chrome.noteLoginURL(value)
-                }
-            }
-        }
+        _ = outputPipeHandle
         try login.run()
         process = login
+    }
+
+    static func openPhoneCdkTabIfAvailable() {
+        chromeSession?.openPhoneCdkTabIfAvailable()
     }
 
     static func stop() {
@@ -3995,7 +4215,7 @@ private struct SaveOutput: Decodable {
     let action: String?
 }
 
-private struct ImportJsonOutput: Decodable {
+struct ImportJsonOutput: Decodable {
     let format: String
     let created: Int
     let updated: Int
@@ -4005,19 +4225,83 @@ private struct ImportJsonOutput: Decodable {
 struct AccountIdentity: Decodable, Equatable {
     let email: String
     let subject: String?
+    let workspaceId: String?
+    let workspaceName: String?
+    let planLabel: String?
 
-    init(email: String, subject: String? = nil) {
+    init(
+        email: String,
+        subject: String? = nil,
+        workspaceId: String? = nil,
+        workspaceName: String? = nil,
+        planLabel: String? = nil
+    ) {
         self.email = email
         self.subject = subject
+        self.workspaceId = workspaceId
+        self.workspaceName = workspaceName
+        self.planLabel = planLabel
+    }
+
+    var displaySummary: String {
+        if let ws = workspaceName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !ws.isEmpty,
+           ws.caseInsensitiveCompare("personal") != .orderedSame {
+            if let plan = planLabel, !plan.isEmpty {
+                return "\(email) (\(plan) · \(ws))"
+            }
+            return "\(email) (\(ws))"
+        }
+        if let band = Self.planWorkspaceBand(planLabel),
+           band == "business" || band == "team" || band == "enterprise",
+           let plan = planLabel {
+            return "\(email) (\(plan))"
+        }
+        return email
+    }
+
+    static func planWorkspaceBand(_ planLabel: String?) -> String? {
+        guard let raw = planLabel else { return nil }
+        let normalized = raw.replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: "_", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !normalized.isEmpty else { return nil }
+        switch normalized {
+        case "free", "go", "plus", "pro", "pro lite":
+            return "personal"
+        case "business":
+            return "business"
+        case "team":
+            return "team"
+        case "enterprise":
+            return "enterprise"
+        case "edu", "k12":
+            return "edu"
+        default:
+            return nil
+        }
     }
 
     func matches(_ other: AccountIdentity) -> Bool {
+        let userMatches: Bool
         switch (subject, other.subject) {
         case let (.some(left), .some(right)):
-            return left == right
+            userMatches = left == right
         default:
-            return email.caseInsensitiveCompare(other.email) == .orderedSame
+            userMatches = email.caseInsensitiveCompare(other.email) == .orderedSame
         }
+        guard userMatches else { return false }
+        let leftWs = workspaceId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rightWs = other.workspaceId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let leftWs, !leftWs.isEmpty, let rightWs, !rightWs.isEmpty {
+            return leftWs == rightWs
+        }
+        if let leftBand = Self.planWorkspaceBand(planLabel),
+           let rightBand = Self.planWorkspaceBand(other.planLabel) {
+            return leftBand == rightBand
+        }
+        return true
     }
 }
 
@@ -4360,8 +4644,8 @@ private enum ResetNotifier {
             title: AppLanguage.text("Sự cố dịch vụ OpenAI", "OpenAI service issue"),
             subtitle: localizedOpenAIIncidentSubtitle(status.description),
             body: AppLanguage.text(
-                "Trạng thái dịch vụ không còn ổn định. Kiểm tra notch hoặc tab Vận hành.",
-                "Service status is no longer healthy. Check the notch or the Operations tab."
+                "Trạng thái dịch vụ không còn ổn định. Kiểm tra thanh menu hoặc tab Vận hành.",
+                "Service status is no longer healthy. Check the menu bar or the Operations tab."
             )
         )
     }
@@ -4451,8 +4735,8 @@ private enum ResetNotifier {
                 "\(windowLabel) at \(remaining)%. Auto-switch will change accounts when quota runs out."
             )
             : AppLanguage.text(
-                "\(windowLabel) còn \(remaining)%. Cân nhắc chuyển tài khoản từ notch.",
-                "\(windowLabel) at \(remaining)%. Consider switching from the notch."
+                "\(windowLabel) còn \(remaining)%. Cân nhắc chuyển tài khoản từ thanh menu.",
+                "\(windowLabel) at \(remaining)%. Consider switching from the menu bar."
             )
         enqueue(
             identifier: "codex-roster-low-quota-\(accountKey)-\(remaining)",
@@ -4761,6 +5045,8 @@ struct SavedAccount: Identifiable, Decodable {
     let name: String?
     let customLabel: String?
     let planLabel: String?
+    let workspaceId: String?
+    let workspaceName: String?
     let environment: String
     let isActive: Bool
     let archived: Bool
@@ -4786,7 +5072,9 @@ struct SavedAccount: Identifiable, Decodable {
             updatedAt: updatedAt,
             lastActivatedAt: lastActivatedAt,
             usage: usage,
-            usageError: usageError
+            usageError: usageError,
+            workspaceId: workspaceId,
+            workspaceName: workspaceName
         )
     }
 
@@ -4805,7 +5093,9 @@ struct SavedAccount: Identifiable, Decodable {
         updatedAt: RustDate? = nil,
         lastActivatedAt: RustDate? = nil,
         usage: AccountUsage?,
-        usageError: String?
+        usageError: String?,
+        workspaceId: String? = nil,
+        workspaceName: String? = nil
     ) {
         self.id = id
         self.provider = provider
@@ -4814,6 +5104,8 @@ struct SavedAccount: Identifiable, Decodable {
         self.name = name
         self.customLabel = customLabel
         self.planLabel = planLabel
+        self.workspaceId = workspaceId
+        self.workspaceName = workspaceName
         self.environment = environment
         self.isActive = isActive
         self.archived = archived
@@ -4883,6 +5175,15 @@ struct SavedAccount: Identifiable, Decodable {
 
     var displayName: String {
         customLabel?.isEmpty == false ? customLabel! : (name?.isEmpty == false ? name! : email)
+    }
+
+    var displayWorkspaceBadge: String? {
+        guard let ws = workspaceName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !ws.isEmpty,
+              ws.caseInsensitiveCompare("personal") != .orderedSame else {
+            return nil
+        }
+        return ws
     }
 
     var aiProvider: AIProvider {
@@ -4995,9 +5296,11 @@ struct SavedAccount: Identifiable, Decodable {
         switch planSortRank {
         case 0: return "pro"
         case 1: return "plus"
-        case 2: return "team"
-        case 3: return "edu"
-        case 4: return "free"
+        case 2: return "business"
+        case 3: return "team"
+        case 4: return "enterprise"
+        case 5: return "edu"
+        case 6: return "free"
         default: return "other"
         }
     }
@@ -5023,23 +5326,23 @@ struct SavedAccount: Identifiable, Decodable {
         canSwitchUsingBankedReset
     }
 
-    /// Lower rank sorts first: Pro → Plus → Team/Business → Free → unknown.
+    /// Lower rank sorts first: Pro → Plus → Business → Team → Enterprise → Edu → Free → unknown.
     var planSortRank: Int {
         let plan = (planLabel ?? "").lowercased()
         if plan.contains("pro") { return 0 }
         if plan.contains("plus") { return 1 }
-        if plan.contains("team") || plan.contains("business") || plan.contains("enterprise") {
-            return 2
-        }
+        if plan.contains("business") { return 2 }
+        if plan.contains("team") { return 3 }
+        if plan.contains("enterprise") { return 4 }
         // Education plans (K12, Edu, Campus…) used to fall through to "Other"
         // because only pro/plus/team/free were recognised.
         if plan.contains("edu") || plan.contains("k12") || plan.contains("school")
             || plan.contains("campus") {
-            return 3
+            return 5
         }
-        if plan.contains("free") || plan.contains("go") { return 4 }
-        if plan.isEmpty { return 6 }
-        return 5
+        if plan.contains("free") || plan.contains("go") { return 6 }
+        if plan.isEmpty { return 8 }
+        return 7
     }
 
     /// Explicit Free/Go label for UI chips — empty/unknown plans stay unlabeled.
@@ -5109,89 +5412,50 @@ func accountSortIsOrderedByWeeklyQuota(_ left: SavedAccount, _ right: SavedAccou
     left.switchQuotaScore > right.switchQuotaScore
 }
 
-/// Shared notch roster sizing: collapsed scroll area inside a panoramic deck;
-/// expanded shows the full roster without scrolling for typical sizes.
-///
-/// Expand grows height to fit every account row **and** plan-section header.
-/// Two readable columns remain fixed; long rosters scroll in a bounded viewport.
-///
-/// Pass `hasNextActionCaption: true` only when the caption row is visible so
-/// all-clear layouts do not reserve a tall empty footer under Danh bạ.
-enum NotchRosterLayout {
-    /// Expanded panoramic width (keep in sync with `NotchWindowView.maxExpandedWidth`
-    /// and `PrismQuickSwitchDeck` frame).
-    static let deckWidth: CGFloat = 1020
-    static var collapsedDeckHeight: CGFloat {
-        collapsedRosterHeight + upperDeckHeight(for: NotchGeometry.detect().inset)
-            + deckTopInset + deckBottomInset + deckSectionSpacing
-            + switchboardHeaderHeight + switchboardTopInset + switchboardBottomInset
-            + switchboardContentSpacing
-    }
-    static let collapsedRosterHeight: CGFloat = 280
-    /// Compact next-action caption between upper wings and roster.
-    static let nextActionCaptionHeight: CGFloat = 30
-    /// Outer chrome around the panoramic deck (keep in sync with PrismQuickSwitchDeck).
+/// Shared menu-bar popover roster sizing: 1 column in compact mode, 2 columns when expanded.
+enum MenuBarRosterLayout {
+    static let compactWidth: CGFloat = 480
+    static let expandedWidth: CGFloat = 780
+    static let collapsedRosterHeight: CGFloat = 342
+    static let nextActionCaptionHeight: CGFloat = 24
     static let deckHorizontalInset: CGFloat = 12
-    static let deckTopInset: CGFloat = deckHorizontalInset
-    static let deckBottomInset: CGFloat = deckHorizontalInset
-    /// Shared by the overlay navigation and the center automation column.
-    static let screenSwitcherHeight: CGFloat = 28
-    static let screenSwitcherTopInset: CGFloat = 4
-    static let screenSwitcherGap: CGFloat = 8
-    static let switchboardHeaderHeight: CGFloat = 28
-    static let switchboardTopInset: CGFloat = 6
-    static let switchboardBottomInset: CGFloat = 4
-    static let switchboardContentSpacing: CGFloat = 5
-    /// Two toggles plus a two-line status caption, including the card padding.
-    static let centerAutomationHeight: CGFloat = 96
-
-    static func upperDeckHeight(for notchInset: CGFloat) -> CGFloat {
-        max(156, centerControlsTopInset(notchInset: notchInset) + centerAutomationHeight)
-    }
-
-
-    static func centerControlsTopInset(notchInset: CGFloat) -> CGFloat {
-        let compactHeight = notchInset > 0 ? notchInset : 32
-        return compactHeight + screenSwitcherTopInset + screenSwitcherHeight
-            + screenSwitcherGap - deckTopInset
-    }
-
-    /// Inner padding of the lower switchboard chrome (keep in sync with deck).
-    static let switchboardHorizontalInset: CGFloat = 10
-    /// Spacing between upper wings / caption / roster.
-    static let deckSectionSpacing: CGFloat = deckHorizontalInset
-    /// Comfortable roster cell: identity, text quotas, details, and action.
-    static let rowHeight: CGFloat = 84
-    /// Plan-band header row — shorter than account cards (avoid empty void).
+    static let deckTopInset: CGFloat = 10
+    static let deckBottomInset: CGFloat = 8
+    static let switchboardHeaderHeight: CGFloat = 56
+    static let switchboardTopInset: CGFloat = 2
+    static let switchboardBottomInset: CGFloat = 2
+    static let switchboardContentSpacing: CGFloat = 6
+    static let switchboardHorizontalInset: CGFloat = 0
+    static let deckSectionSpacing: CGFloat = 8
+    static let rowHeight: CGFloat = 64
     static let sectionHeaderHeight: CGFloat = 18
-    /// Extra top padding on non-first plan headers in the grid.
     static let sectionHeaderTopGap: CGFloat = 4
-    static let rowSpacing: CGFloat = 8
-    /// Total vertical padding inside the roster scroll content (top + bottom).
+    static let rowSpacing: CGFloat = 6
     static let gridVerticalPadding: CGFloat = 4
-    static let columnSpacing: CGFloat = 12
-    /// Floor so expanded cards do not crush name/email/meters.
-    static let minComfortableCardWidth: CGFloat = 290
-    static let minColumns = 2
-    static let maxColumns = 2
-    /// The panel starts at the screen top; preserve the Dock and bottom margin.
-    static var availableRosterHeight: CGFloat {
-        let geometry = NotchGeometry.detect()
-        let screen = NSScreen.screens.first { $0.frame == geometry.screenFrame }
-        let available = geometry.screenFrame.maxY - (screen?.visibleFrame.minY ?? geometry.screenFrame.minY) - 12
-        let chrome = collapsedDeckHeight - collapsedRosterHeight + nextActionCaptionHeight + deckSectionSpacing
-        return max(rowHeight + gridVerticalPadding, available - chrome)
-    }
-    static let rosterExpandedKey = "codex_roster_notch_roster_expanded"
+    static let columnSpacing: CGFloat = 10
+    static let rosterExpandedKey = "codex_roster_menubar_roster_expanded"
 
-    /// Usable width inside the LazyVGrid (deck minus outer + switchboard insets).
-    static var rosterContentWidth: CGFloat {
-        deckWidth - 2 * deckHorizontalInset - 2 * switchboardHorizontalInset
+    /// Header + active quota card + automation/telemetry card + footer chrome.
+    static let fixedChromeHeight: CGFloat = 246
+    static let quotaRunwayExtraHeight: CGFloat = 28
+
+    static func popoverWidth(expanded: Bool) -> CGFloat {
+        expanded ? expandedWidth : compactWidth
+    }
+
+    static var availableRosterHeight: CGFloat {
+        let screen = NSScreen.main ?? NSScreen.screens.first
+        let visibleHeight = screen?.visibleFrame.height ?? 820
+        let maxPopover = max(420, visibleHeight - 48)
+        let chrome = fixedChromeHeight + deckTopInset + deckBottomInset + deckSectionSpacing * 3
+            + switchboardHeaderHeight + switchboardTopInset + switchboardBottomInset
+            + switchboardContentSpacing + nextActionCaptionHeight
+        return max(rowHeight + gridVerticalPadding, maxPopover - chrome)
     }
 
     /// Plan-band section sizes in switchboard display order (non-empty only).
     static func planSectionAccountCounts(from accounts: [SavedAccount]) -> [Int] {
-        let groupOrder = ["pro", "plus", "team", "edu", "other", "free"]
+        let groupOrder = ["pro", "plus", "business", "team", "enterprise", "edu", "other", "free"]
         let grouped = Dictionary(grouping: accounts, by: \.planGroupKey)
         return groupOrder.compactMap { key in
             guard let list = grouped[key], !list.isEmpty else { return nil }
@@ -5223,34 +5487,13 @@ enum NotchRosterLayout {
         }
     }
 
-    static func contentRowCount(sectionCounts: [Int], columns: Int) -> Int {
-        let showHeaders = sectionCounts.filter { $0 > 0 }.count > 1
-        return max(1, columnSectionCounts(sectionCounts: sectionCounts, columns: columns).map {
-            $0.reduce(0, +) + (showHeaders ? $0.count : 0)
-        }.max() ?? 0)
+    static func columnCount(expanded: Bool) -> Int {
+        expanded ? 2 : 1
     }
 
-    static func accountRowCount(sectionCounts: [Int], columns: Int) -> Int {
-        max(1, columnRanges(accountCount: sectionCounts.reduce(0) { $0 + max(0, $1) }, columns: columns)
-            .map(\.count).max() ?? 0)
-    }
-
-    /// Columns that still keep cards at/above `minComfortableCardWidth`.
-    static func maxColumnsForComfortableWidth() -> Int {
-        let usable = rosterContentWidth
-        let fitted = Int(floor((usable + columnSpacing) / (minComfortableCardWidth + columnSpacing)))
-        return max(minColumns, min(maxColumns, fitted))
-    }
-
-    /// Preserve readable card width at every roster size.
-    static func preferredColumnCount(sectionCounts: [Int]) -> Int { minColumns }
-
-    /// Keep readable widths; long lists scroll instead of squeezing more columns.
-    static func columnCount(sectionCounts: [Int], expanded: Bool) -> Int { minColumns }
-
-    /// Expanded lists scroll only when their actual height exceeds the screen.
     static func needsRosterScroll(
-        sectionCounts: [Int], expanded: Bool,
+        sectionCounts: [Int],
+        expanded: Bool,
         maximumHeight: CGFloat = availableRosterHeight
     ) -> Bool {
         guard expanded else { return true }
@@ -5258,13 +5501,35 @@ enum NotchRosterLayout {
     }
 
     static func rosterGridHeight(
-        sectionCounts: [Int], expanded: Bool,
+        sectionCounts: [Int],
+        expanded: Bool,
         maximumHeight: CGFloat = availableRosterHeight
     ) -> CGFloat {
-        guard expanded else { return collapsedRosterHeight }
-        let columns = columnCount(sectionCounts: sectionCounts, expanded: true)
+        guard expanded else {
+            let total = sectionCounts.reduce(0) { $0 + max(0, $1) }
+            if total == 0 {
+                return rowHeight + gridVerticalPadding + 20
+            }
+            let full = rosterGridHeight(sectionCounts: sectionCounts, expanded: true, columnsOverride: 1, maximumHeight: .greatestFiniteMagnitude)
+            return min(full, collapsedRosterHeight)
+        }
+        return rosterGridHeight(
+            sectionCounts: sectionCounts,
+            expanded: true,
+            columnsOverride: columnCount(expanded: true),
+            maximumHeight: maximumHeight
+        )
+    }
+
+    private static func rosterGridHeight(
+        sectionCounts: [Int],
+        expanded: Bool,
+        columnsOverride: Int,
+        maximumHeight: CGFloat
+    ) -> CGFloat {
+        _ = expanded
         let showHeaders = sectionCounts.filter { $0 > 0 }.count > 1
-        let heights = columnSectionCounts(sectionCounts: sectionCounts, columns: columns).map { counts in
+        let heights = columnSectionCounts(sectionCounts: sectionCounts, columns: columnsOverride).map { counts in
             let headers = showHeaders ? counts.count : 0
             let rows = counts.reduce(0, +)
             return CGFloat(headers) * sectionHeaderHeight
@@ -5277,32 +5542,21 @@ enum NotchRosterLayout {
         return min(contentHeight, max(0, maximumHeight))
     }
 
-    static func rosterGridHeight(accountCount: Int, expanded: Bool) -> CGFloat {
-        let counts = accountCount > 0 ? [accountCount] : []
-        return rosterGridHeight(sectionCounts: counts, expanded: expanded)
-    }
-
     static func deckHeight(
         sectionCounts: [Int],
         expanded: Bool,
-        hasNextActionCaption: Bool = false
+        hasNextActionCaption: Bool = false,
+        hasQuotaRunway: Bool = false
     ) -> CGFloat {
-        collapsedDeckHeight - collapsedRosterHeight
-            + rosterGridHeight(sectionCounts: sectionCounts, expanded: expanded)
-            + (hasNextActionCaption ? nextActionCaptionHeight + deckSectionSpacing : 0)
-    }
-
-    static func deckHeight(
-        accountCount: Int,
-        expanded: Bool,
-        hasNextActionCaption: Bool = false
-    ) -> CGFloat {
-        let counts = accountCount > 0 ? [accountCount] : []
-        return deckHeight(
-            sectionCounts: counts,
-            expanded: expanded,
-            hasNextActionCaption: hasNextActionCaption
-        )
+        let grid = rosterGridHeight(sectionCounts: sectionCounts, expanded: expanded)
+        let caption = hasNextActionCaption ? (nextActionCaptionHeight + deckSectionSpacing) : 0
+        let runway = hasQuotaRunway ? quotaRunwayExtraHeight : 0
+        return fixedChromeHeight
+            + runway
+            + deckTopInset + deckBottomInset + deckSectionSpacing * 2
+            + switchboardHeaderHeight + switchboardTopInset + switchboardBottomInset + switchboardContentSpacing
+            + caption
+            + grid
     }
 }
 

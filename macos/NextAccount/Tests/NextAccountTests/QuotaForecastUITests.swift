@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import CodexRoster
 
-/// Forecast and runway math surfaced in the notch deck (audit E2/F wave 2).
+/// Forecast and runway math surfaced in the menu bar popover (audit E2/F wave 2).
 ///
 /// The expected strings are the implementation's real output: `humanize` only
 /// switches to hours at 120 minutes, so 100 minutes reads "100m", not "1h 40m".
@@ -132,7 +132,7 @@ import Testing
     #expect(!RosterListFilter.triage(.ready).matches(archived), "archived rows must not reappear under Ready")
 }
 
-/// Notch ear labels must degrade instead of clipping (the ears are 146pt wide).
+/// Compact reset labels must fit inside narrow menu bar / tooltip badges.
 @Test func earCompactDropsMinutesOnceTheResetIsFarAway() {
     let calendar = Calendar.current
     let far = calendar.date(byAdding: .day, value: 3, to: Date())!

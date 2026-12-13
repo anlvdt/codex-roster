@@ -439,3 +439,137 @@ import Testing
     #expect(accountSortIsOrderedByWeeklyQuota(usable, weeklyDead))
     #expect(accountSortIsOrderedByWeeklyQuota(highWeekly, weeklyDead))
 }
+
+@Test func accountIdentityDistinguishesWorkspacesForSameEmailAndSubject() {
+    let personal = AccountIdentity(
+        email: "shared@example.invalid",
+        subject: "sub-shared",
+        workspaceId: "ws-personal",
+        workspaceName: nil
+    )
+    let business = AccountIdentity(
+        email: "shared@example.invalid",
+        subject: "sub-shared",
+        workspaceId: "ws-acme",
+        workspaceName: "Acme Corp"
+    )
+    let sameBusiness = AccountIdentity(
+        email: "shared@example.invalid",
+        subject: "sub-shared",
+        workspaceId: "ws-acme",
+        workspaceName: "Acme Corp"
+    )
+    let legacyNoWorkspace = AccountIdentity(
+        email: "shared@example.invalid",
+        subject: "sub-shared"
+    )
+
+    #expect(!personal.matches(business))
+    #expect(business.matches(sameBusiness))
+    #expect(business.matches(legacyNoWorkspace))
+    #expect(business.displaySummary == "shared@example.invalid (Acme Corp)")
+    #expect(personal.displaySummary == "shared@example.invalid")
+}
+
+@MainActor
+@Test func authJSONIdentityExtractsBusinessAndPersonalWorkspaces() throws {
+    func base64URL(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+    func makeAuthJSON(plan: String, accountId: String, orgTitle: String) throws -> Data {
+        let header = base64URL(Data(#"{"alg":"none"}"#.utf8))
+        let claims: [String: Any] = [
+            "email": "member@example.invalid",
+            "sub": "sub-1",
+            "https://api.openai.com/auth": [
+                "chatgpt_plan_type": plan,
+                "chatgpt_account_id": accountId,
+                "organizations": [
+                    ["id": "org-1", "title": orgTitle, "is_default": true]
+                ]
+            ]
+        ]
+        let payload = base64URL(try JSONSerialization.data(withJSONObject: claims))
+        let root: [String: Any] = [
+            "tokens": [
+                "access_token": "at-test",
+                "refresh_token": "rt-test",
+                "id_token": "\(header).\(payload).",
+                "account_id": accountId
+            ]
+        ]
+        return try JSONSerialization.data(withJSONObject: root)
+    }
+
+    let businessIdentity = AccountStore.identityFromAuthJSON(
+        try makeAuthJSON(plan: "business", accountId: "ws-biz-1", orgTitle: "Acme Corp")
+    )
+    #expect(businessIdentity?.workspaceId == "ws-biz-1")
+    #expect(businessIdentity?.workspaceName == "Acme Corp")
+    #expect(businessIdentity?.planLabel == "Business")
+
+    let teamIdentity = AccountStore.identityFromAuthJSON(
+        try makeAuthJSON(plan: "team", accountId: "ws-team-1", orgTitle: "Beta Team")
+    )
+    #expect(teamIdentity?.planLabel == "Team")
+
+    let freeIdentity = AccountStore.identityFromAuthJSON(
+        try makeAuthJSON(plan: "free", accountId: "ws-free-1", orgTitle: "Personal")
+    )
+    #expect(freeIdentity?.planLabel == "Free")
+    #expect(freeIdentity?.workspaceName == nil)
+
+    let personalIdentity = AccountStore.identityFromAuthJSON(
+        try makeAuthJSON(plan: "plus", accountId: "ws-personal-1", orgTitle: "Personal")
+    )
+    #expect(personalIdentity?.workspaceId == "ws-personal-1")
+    #expect(personalIdentity?.workspaceName == nil)
+    #expect(personalIdentity?.planLabel == "Plus")
+}
+
+@Test func accountIdentityDistinguishesFreeTeamAndBusinessBandsWithoutWorkspaceID() {
+    let free = AccountIdentity(email: "member@example.invalid", subject: "sub-1", planLabel: "Free")
+    let plus = AccountIdentity(email: "member@example.invalid", subject: "sub-1", planLabel: "Plus")
+    let team = AccountIdentity(email: "member@example.invalid", subject: "sub-1", planLabel: "Team")
+    let business = AccountIdentity(email: "member@example.invalid", subject: "sub-1", planLabel: "Business")
+
+    #expect(!free.matches(team))
+    #expect(!free.matches(business))
+    #expect(!team.matches(business))
+    #expect(free.matches(plus))
+    #expect(business.displaySummary == "member@example.invalid (Business)")
+}
+
+@Test func savedAccountDisplayWorkspaceBadgeHidesPersonalAndSeparatesPlanGroups() {
+    func row(plan: String, workspaceName: String? = nil) -> SavedAccount {
+        SavedAccount(
+            id: UUID(),
+            provider: "open_ai",
+            email: "member@example.invalid",
+            name: nil,
+            customLabel: nil,
+            planLabel: plan,
+            environment: "macos",
+            isActive: false,
+            archived: false,
+            usage: nil,
+            usageError: nil,
+            workspaceId: "ws-\(plan.lowercased())",
+            workspaceName: workspaceName
+        )
+    }
+    let business = row(plan: "Business", workspaceName: "Acme Corp")
+    let personal = row(plan: "Plus", workspaceName: "Personal")
+
+    #expect(business.displayWorkspaceBadge == "Acme Corp")
+    #expect(personal.displayWorkspaceBadge == nil)
+    #expect(row(plan: "Pro").planGroupKey == "pro")
+    #expect(row(plan: "Plus").planGroupKey == "plus")
+    #expect(business.planGroupKey == "business")
+    #expect(row(plan: "Team").planGroupKey == "team")
+    #expect(row(plan: "Enterprise").planGroupKey == "enterprise")
+    #expect(row(plan: "Free").planGroupKey == "free")
+}

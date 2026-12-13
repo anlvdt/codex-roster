@@ -51,10 +51,40 @@ struct CodexActivityEntry: Decodable, Equatable, Identifiable {
 
 enum RosterDisplayPreferences {
     static let resetAsClockKey = "codex_roster_reset_as_clock"
+    static let menuBarStyleKey = "codex_roster_menubar_style"
 
     static var resetAsClock: Bool {
         get { UserDefaults.standard.bool(forKey: resetAsClockKey) }
         set { UserDefaults.standard.set(newValue, forKey: resetAsClockKey) }
+    }
+
+    static var menuBarStyle: MenuBarDisplayStyle {
+        get {
+            let raw = UserDefaults.standard.string(forKey: menuBarStyleKey) ?? ""
+            return MenuBarDisplayStyle(rawValue: raw) ?? .dualPercent
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: menuBarStyleKey)
+        }
+    }
+}
+
+enum MenuBarDisplayStyle: String, CaseIterable, Identifiable {
+    case dualPercent
+    case primaryPercent
+    case iconOnly
+
+    var id: String { rawValue }
+
+    func title(in language: AppLanguage) -> String {
+        switch self {
+        case .dualPercent:
+            return language == .vietnamese ? "5h & Tuần %" : "5h & Weekly %"
+        case .primaryPercent:
+            return language == .vietnamese ? "Chỉ %" : "Primary %"
+        case .iconOnly:
+            return language == .vietnamese ? "Chỉ biểu tượng" : "Icon only"
+        }
     }
 }
 

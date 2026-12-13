@@ -1,11 +1,34 @@
 import SwiftUI
 
+/// Time-elapsed pace marker inspired by CodexBar & cc-switch: shows where
+/// remaining window time sits on the 0–100% remaining quota bar.
+enum QuotaPaceMarker {
+    static let fiveHourDuration: TimeInterval = 5 * 3600
+    static let weeklyDuration: TimeInterval = 7 * 86_400
+    static let monthlyDuration: TimeInterval = 30 * 86_400
+
+    static func remainingTimeFraction(
+        resetAt: Date?,
+        windowDuration: TimeInterval,
+        now: Date = .now
+    ) -> CGFloat? {
+        guard let resetAt, windowDuration > 0 else { return nil }
+        let remaining = resetAt.timeIntervalSince(now)
+        guard remaining > 0 else { return nil }
+        let ratio = remaining / windowDuration
+        guard ratio > 0.02, ratio < 0.98 else { return nil }
+        return CGFloat(min(max(ratio, 0), 1))
+    }
+}
+
 /// Components for precision tactile quota gauges, dual chambers, and reset clocks.
 struct PrismDualChamberGauge: View {
     let fiveHour: UsageWindow?
     let weekly: UsageWindow?
     var showLabels: Bool = true
     var compact: Bool = false
+    var primaryLabel: String? = nil
+    var showsWeekly: Bool = true
     @EnvironmentObject private var language: LanguageStore
 
     private var fivePercent: Int? {
@@ -16,20 +39,39 @@ struct PrismDualChamberGauge: View {
         weekly?.displayRemainingPercent
     }
 
+    private var resolvedPrimaryLabel: String {
+        if let primaryLabel, !primaryLabel.isEmpty {
+            return primaryLabel
+        }
+        if let resetAt = fiveHour?.resetAt.value,
+           resetAt.timeIntervalSinceNow > 10 * 86_400 {
+            return "1M"
+        }
+        return "5H"
+    }
+
+    private var primaryDuration: TimeInterval {
+        resolvedPrimaryLabel.uppercased() == "1M"
+            ? QuotaPaceMarker.monthlyDuration
+            : QuotaPaceMarker.fiveHourDuration
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: compact ? 4 : 10) {
-            // Chamber 1: 5-Hour Rolling Allowance (Segmented)
-            VStack(alignment: .leading, spacing: compact ? 2 : 3) {
+        VStack(alignment: .leading, spacing: compact ? 5 : 10) {
+            // Chamber 1: Primary Rolling Allowance (Segmented + Pace Marker)
+            VStack(alignment: .leading, spacing: compact ? 2.5 : 3) {
                 HStack(spacing: 4) {
                     if compact {
-                        Text("5H")
+                        Text(resolvedPrimaryLabel)
                             .font(PrismTheme.fontChip)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: true, vertical: false)
                             .frame(minWidth: 30, alignment: .leading)
                     } else {
                         Label {
-                            Text(language.text("Cửa sổ 5 giờ", "5-hour window"))
+                            Text(resolvedPrimaryLabel.uppercased() == "1M"
+                                ? language.text("Cửa sổ tháng", "Monthly window")
+                                : language.text("Cửa sổ 5 giờ", "5-hour window"))
                                 .font(PrismTheme.fontBodyCompactMedium)
                                 .foregroundStyle(.secondary)
                         } icon: {
@@ -41,92 +83,126 @@ struct PrismDualChamberGauge: View {
 
                     Spacer(minLength: 4)
 
+                    if showLabels, let fiveHour {
+                        Text(fiveHour.resetDescription(in: language.language))
+                            .font(PrismTheme.fontMicro)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+
                     if let fivePercent {
                         Text("\(fivePercent)%")
                             .font(compact ? PrismTheme.fontCaptionBold : PrismTheme.fontMetricSub)
                             .monospacedDigit()
-                            .foregroundStyle(PrismTheme.quotaTint(percent: fivePercent))
+                            .foregroundStyle(PrismTheme.quotaTextTint(percent: fivePercent))
+                            .frame(minWidth: 36, alignment: .trailing)
                     } else {
-                        Text(language.text("—", "—"))
+                        Text("—")
                             .font(PrismTheme.fontChip)
                             .foregroundStyle(.secondary)
                     }
                 }
 
-                PrismSegmentedBar(percent: fivePercent ?? 0, segments: 5, height: compact ? 4 : 7)
-
-                if showLabels, let fiveHour {
-                    Text(fiveHour.resetDescription(in: language.language))
-                        .font(PrismTheme.fontMicro)
-                        .foregroundStyle(
-                            PrismTheme.resetProximityTint(window: fiveHour, kind: .fiveHour)
-                        )
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
+                ZStack(alignment: .leading) {
+                    PrismSegmentedBar(percent: fivePercent ?? 0, segments: 5, height: compact ? 5 : 7)
+                    if let pace = QuotaPaceMarker.remainingTimeFraction(
+                        resetAt: fiveHour?.resetAt.value,
+                        windowDuration: primaryDuration
+                    ) {
+                        paceMarkerOverlay(fraction: pace, height: compact ? 7 : 9)
+                    }
                 }
             }
 
-            // Chamber 2: Weekly Quota Horizon
-            VStack(alignment: .leading, spacing: compact ? 2 : 3) {
-                HStack(spacing: 4) {
-                    if compact {
-                        Text(language.text("Tuần", "Wk"))
-                            .font(PrismTheme.fontChip)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .frame(minWidth: 30, alignment: .leading)
-                    } else {
-                        Label {
-                            Text(language.text("Hạn mức tuần", "Weekly quota"))
-                                .font(PrismTheme.fontBodyCompactMedium)
+            if showsWeekly {
+                // Chamber 2: Weekly Quota Horizon
+                VStack(alignment: .leading, spacing: compact ? 2.5 : 3) {
+                    HStack(spacing: 4) {
+                        if compact {
+                            Text(language.text("Tuần", "Wk"))
+                                .font(PrismTheme.fontChip)
                                 .foregroundStyle(.secondary)
-                        } icon: {
-                            Image(systemName: "calendar")
-                                .font(PrismTheme.fontCaptionRegular)
-                                .foregroundStyle(PrismTheme.quotaTint(percent: weekPercent))
+                                .fixedSize(horizontal: true, vertical: false)
+                                .frame(minWidth: 30, alignment: .leading)
+                        } else {
+                            Label {
+                                Text(language.text("Hạn mức tuần", "Weekly quota"))
+                                    .font(PrismTheme.fontBodyCompactMedium)
+                                    .foregroundStyle(.secondary)
+                            } icon: {
+                                Image(systemName: "calendar")
+                                    .font(PrismTheme.fontCaptionRegular)
+                                    .foregroundStyle(PrismTheme.quotaTint(percent: weekPercent))
+                            }
+                        }
+
+                        Spacer(minLength: 4)
+
+                        if showLabels, let weekly {
+                            Text(weekly.resetDescription(in: language.language))
+                                .font(PrismTheme.fontMicro)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+
+                        if let weekPercent {
+                            Text("\(weekPercent)%")
+                                .font(compact ? PrismTheme.fontCaptionBold : PrismTheme.fontMetricSub)
+                                .monospacedDigit()
+                                .foregroundStyle(PrismTheme.quotaTextTint(percent: weekPercent))
+                                .frame(minWidth: 36, alignment: .trailing)
+                        } else {
+                            Text("—")
+                                .font(PrismTheme.fontChip)
+                                .foregroundStyle(.secondary)
                         }
                     }
 
-                    Spacer(minLength: 4)
+                    GeometryReader { geo in
+                        let barHeight: CGFloat = compact ? 5 : 6
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(PrismTheme.trackFill)
+                                .frame(height: barHeight)
 
-                    if let weekPercent {
-                        Text("\(weekPercent)%")
-                            .font(compact ? PrismTheme.fontCaptionBold : PrismTheme.fontMetricSub)
-                            .monospacedDigit()
-                            .foregroundStyle(PrismTheme.quotaTint(percent: weekPercent))
-                    } else {
-                        Text(language.text("—", "—"))
-                            .font(PrismTheme.fontChip)
-                            .foregroundStyle(.secondary)
+                            let width = max(0, min(geo.size.width, geo.size.width * CGFloat(weekPercent ?? 0) / 100.0))
+                            Capsule()
+                                .fill(PrismTheme.quotaTint(percent: weekPercent))
+                                .frame(width: width, height: barHeight)
+
+                            if let pace = QuotaPaceMarker.remainingTimeFraction(
+                                resetAt: weekly?.resetAt.value,
+                                windowDuration: QuotaPaceMarker.weeklyDuration
+                            ) {
+                                Capsule()
+                                    .fill(Color.primary.opacity(0.68))
+                                    .frame(width: 2, height: barHeight + 4)
+                                    .padding(1)
+                                    .background(Capsule().fill(PrismTheme.popoverCardBackground))
+                                    .offset(x: max(0, min(geo.size.width - 4, geo.size.width * pace - 2)))
+                            }
+                        }
                     }
-                }
-
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(PrismTheme.trackFill)
-                            .frame(height: compact ? 3 : 4)
-
-                        let width = max(0, min(geo.size.width, geo.size.width * CGFloat(weekPercent ?? 0) / 100.0))
-                        Capsule()
-                            .fill(PrismTheme.quotaGradient(percent: weekPercent))
-                            .frame(width: width, height: compact ? 3 : 4)
-                            .shadow(color: PrismTheme.quotaTint(percent: weekPercent).opacity(0.3), radius: compact ? 1 : 2)
-                    }
-                }
-                .frame(height: compact ? 3 : 4)
-
-                if showLabels, let weekly {
-                    Text(weekly.resetDescription(in: language.language))
-                        .font(PrismTheme.fontMicro)
-                        .foregroundStyle(
-                            PrismTheme.resetProximityTint(window: weekly, kind: .weekly)
-                        )
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
+                    .frame(height: compact ? 7 : 8)
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func paceMarkerOverlay(fraction: CGFloat, height: CGFloat) -> some View {
+        GeometryReader { geo in
+            Capsule()
+                .fill(Color.primary.opacity(0.68))
+                .frame(width: 2, height: height + 1)
+                .padding(1)
+                .background(Capsule().fill(PrismTheme.popoverCardBackground))
+                .offset(x: max(0, min(geo.size.width - 4, geo.size.width * fraction - 2)), y: -1.5)
+        }
+        .frame(height: height + 2)
+        .allowsHitTesting(false)
     }
 }
 
@@ -152,128 +228,12 @@ struct PrismSegmentedBar: View {
                             RoundedRectangle(cornerRadius: height / 2, style: .continuous)
                                 .fill(tint)
                                 .frame(width: geo.size.width * CGFloat(fillRatio))
-                                .shadow(color: tint.opacity(0.25), radius: 1.5)
                         }
                     }
                 }
                 .frame(height: height)
             }
         }
-    }
-}
-
-/// Arc gauge (180 or 120-degree sweep) for compact account cards & tiles
-struct PrismArcGauge: View {
-    let percent: Int?
-    var size: CGFloat = 42
-    var lineWidth: CGFloat = 3.5
-
-    private var ratio: CGFloat {
-        guard let p = percent else { return 0 }
-        return max(0, min(1, CGFloat(p) / 100.0))
-    }
-
-    var body: some View {
-        ZStack {
-            // Track arc
-            Circle()
-                .trim(from: 0.15, to: 0.85)
-                .stroke(
-                    PrismTheme.surfaceHover,
-                    style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
-                )
-                .rotationEffect(.degrees(90))
-
-            // Value arc
-            if ratio > 0 {
-                Circle()
-                    .trim(from: 0.15, to: 0.15 + (0.70 * ratio))
-                    .stroke(
-                        PrismTheme.quotaTint(percent: percent),
-                        style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
-                    )
-                    .rotationEffect(.degrees(90))
-                    .shadow(color: PrismTheme.quotaTint(percent: percent).opacity(0.35), radius: 2)
-            }
-        }
-        .frame(width: size, height: size)
-    }
-}
-
-/// Micro filament dual-line gauge for ultra-compact tiles.
-struct PrismFilamentBar: View {
-    @EnvironmentObject private var language: LanguageStore
-    let fivePercent: Int?
-    let weekPercent: Int?
-    /// Optional monthly spend-control remaining % (`credit_limit`). Shown only when
-    /// the usage payload publishes it — never derived from weekly/5H.
-    var monthPercent: Int? = nil
-    var width: CGFloat = 36
-    var height: CGFloat = 3.5
-    /// Axis labels (5H / Wk). Hide on dense roster rows; tooltip still has them.
-    var showAxisLabels: Bool = true
-    var showPercents: Bool = true
-
-    var body: some View {
-        VStack(alignment: .trailing, spacing: 2) {
-            filamentRow(label: "5H", percent: fivePercent)
-            filamentRow(label: language.text("Wk", "Wk"), percent: weekPercent)
-            if let monthPercent {
-                filamentRow(label: language.text("Th", "Mo"), percent: monthPercent)
-            }
-        }
-        .help(helpText)
-    }
-
-    private var helpText: String {
-        var parts = [
-            language.text(
-                "5H: \(fivePercent.map { "\($0)%" } ?? "—")",
-                "5H: \(fivePercent.map { "\($0)%" } ?? "—")"
-            ),
-            language.text(
-                "Tuần: \(weekPercent.map { "\($0)%" } ?? "—")",
-                "Weekly: \(weekPercent.map { "\($0)%" } ?? "—")"
-            ),
-        ]
-        if let monthPercent {
-            parts.append(language.text("Tháng: \(monthPercent)%", "Monthly: \(monthPercent)%"))
-        }
-        return parts.joined(separator: ", ")
-    }
-
-    private func filamentRow(label: String, percent: Int?) -> some View {
-        HStack(spacing: 3) {
-            if showAxisLabels {
-                Text(label)
-                    .font(PrismTheme.fontMicro)
-                    .foregroundStyle(PrismTheme.textSecondary)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .frame(minWidth: 14, alignment: .leading)
-            }
-
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(PrismTheme.surfaceStrong)
-                    Capsule()
-                        .fill(PrismTheme.quotaTint(percent: percent))
-                        .frame(width: max(0, min(geo.size.width, geo.size.width * CGFloat(percent ?? 0) / 100.0)))
-                }
-            }
-            .frame(width: width, height: height)
-
-            if showPercents {
-                // fixedSize before frame so "100%" never wraps; minWidth keeps columns aligned.
-                Text(percent.map { "\($0)%" } ?? "—")
-                    .font(PrismTheme.fontChip)
-                    .monospacedDigit()
-                    .foregroundStyle(PrismTheme.quotaTint(percent: percent))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .frame(minWidth: 34, alignment: .trailing)
-            }
-        }
-        .fixedSize(horizontal: true, vertical: true)
     }
 }
 
@@ -298,9 +258,73 @@ struct PrismResetClockChip: View {
             .padding(.vertical, 2)
             .background(
                 Capsule()
-                    .fill(PrismTheme.surfacePanel)
+                    .fill(PrismTheme.popoverSurfaceSoft)
                     .overlay(Capsule().strokeBorder(PrismTheme.trackFill, lineWidth: 0.5))
             )
         }
+    }
+}
+
+struct PrismBankedResetCountBadge: View {
+    enum Style {
+        case filament
+        case identity
+        case card
+    }
+
+    let count: Int
+    var style: Style = .filament
+    var helpText: String = ""
+
+    var body: some View {
+        Group {
+            switch style {
+            case .filament:
+                HStack(spacing: 3) {
+                    Image(systemName: "arrow.counterclockwise")
+                        .font(PrismTheme.fontCaptionBold)
+                        .foregroundStyle(PrismTheme.warning.opacity(0.9))
+                    Text("\(count)")
+                        .font(PrismTheme.fontMetricDense)
+                        .monospacedDigit()
+                        .foregroundStyle(PrismTheme.warning)
+                    Text("BR")
+                        .font(PrismTheme.fontMicroChip)
+                        .foregroundStyle(PrismTheme.warning.opacity(0.78))
+                }
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(PrismTheme.chipFill(PrismTheme.warning, opacity: 0.16)))
+                .overlay(Capsule().strokeBorder(PrismTheme.chipStroke(PrismTheme.warning, opacity: 0.28), lineWidth: 0.5))
+
+            case .identity:
+                HStack(spacing: 2.5) {
+                    Image(systemName: "arrow.counterclockwise.circle.fill")
+                        .font(PrismTheme.fontChipIcon)
+                    Text(AppLanguage.text("+\(count) dự phòng", "+\(count) banked"))
+                        .font(PrismTheme.fontChip)
+                }
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(PrismTheme.chipFill(PrismTheme.warning)))
+                .foregroundStyle(PrismTheme.warning)
+
+            case .card:
+                HStack(spacing: 2) {
+                    Image(systemName: "arrow.counterclockwise.circle.fill")
+                        .font(PrismTheme.fontMicro)
+                    Text("+\(count)")
+                        .font(PrismTheme.fontChip)
+                }
+                .padding(.horizontal, 4)
+                .padding(.vertical, 1)
+                .background(Capsule().fill(PrismTheme.chipFill(PrismTheme.warning)))
+                .foregroundStyle(PrismTheme.warning)
+            }
+        }
+        .fixedSize()
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(helpText.isEmpty ? "\(count) banked resets" : helpText)
+        .help(helpText)
     }
 }

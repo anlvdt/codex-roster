@@ -1,29 +1,58 @@
 import CryptoKit
 import Foundation
 
-/// Credentials entered on the Add Account sheet. Kept in memory for one login
-/// only — never written to disk, logs, or the roster snapshot.
+/// Credentials entered on the Add Account sheet / Bulk import. Kept in memory
+/// for one login only — never written to disk, logs, or the roster snapshot.
 struct OpenAILoginCredentials: Equatable {
     var email: String
     var password: String
     var twoFactor: String
+    var phoneCdkURL: String = ""
 
     var trimmedEmail: String { email.trimmingCharacters(in: .whitespacesAndNewlines) }
     var trimmedPassword: String { password.trimmingCharacters(in: .whitespacesAndNewlines) }
     var trimmedTwoFactor: String { twoFactor.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var trimmedPhoneCdkURL: String { phoneCdkURL.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var hasTwoFactor: Bool { !trimmedTwoFactor.isEmpty }
+    var hasPhoneCdk: Bool { !trimmedPhoneCdkURL.isEmpty }
 
     var emailLooksValid: Bool {
-        let value = trimmedEmail
-        guard let at = value.firstIndex(of: "@") else { return false }
-        return at > value.startIndex && at < value.index(before: value.endIndex)
+        BulkAccountParser.isValidEmail(trimmedEmail)
     }
 
-    /// Email + password are required to start. A 2fa.live value is optional,
-    /// but if present it must parse as a TOTP secret or 2fa.live / otpauth URL.
+    var validatedPhoneCdkURL: URL? {
+        guard hasPhoneCdk,
+              let url = URL(string: trimmedPhoneCdkURL),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host,
+              !host.isEmpty else {
+            return nil
+        }
+        return url
+    }
+
+    var phoneCdkCode: String? {
+        guard let url = validatedPhoneCdkURL else { return nil }
+        return BulkAccountParser.extractPhoneCdkCode(from: url)
+    }
+
+    var phoneCdkParseError: String? {
+        guard hasPhoneCdk else { return nil }
+        if validatedPhoneCdkURL == nil {
+            return AppLanguage.text(
+                "Link Phone CDK không hợp lệ. Cần URL http:// hoặc https://.",
+                "Invalid Phone CDK link. Expected an http:// or https:// URL."
+            )
+        }
+        return nil
+    }
+
+    /// Email + password are required to start. 2fa.live and Phone CDK are optional,
+    /// but when present they must parse cleanly.
     var isReadyToStart: Bool {
-        emailLooksValid && !trimmedPassword.isEmpty && twoFactorParseError == nil
+        emailLooksValid && !trimmedPassword.isEmpty && twoFactorParseError == nil && phoneCdkParseError == nil
     }
 
     var twoFactorParseError: String? {

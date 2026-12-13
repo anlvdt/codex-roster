@@ -7,6 +7,7 @@ struct AutomationSettingsView: View {
     @EnvironmentObject private var language: LanguageStore
     @State private var confirmingFullBackupRestore = false
     @AppStorage(RosterDisplayPreferences.resetAsClockKey) private var resetAsClock = false
+    @AppStorage(RosterDisplayPreferences.menuBarStyleKey) private var menuBarStyle = MenuBarDisplayStyle.dualPercent
 
     var body: some View {
         ScrollView {
@@ -25,8 +26,8 @@ struct AutomationSettingsView: View {
                 settingsSection(
                     title: language.text("Tự động hóa", "Automation"),
                     caption: language.text(
-                        "Notch giữ quota và chuyển nhanh; phần này chỉ bật/tắt hành vi nền.",
-                        "The notch owns quota and quick-switch; this panel only toggles background behavior."
+                        "Thanh menu giữ quota và chuyển nhanh; phần này chỉ bật/tắt hành vi nền.",
+                        "The menu bar owns quota and quick-switch; this panel only toggles background behavior."
                     )
                 ) {
                     Toggle(
@@ -112,22 +113,28 @@ struct AutomationSettingsView: View {
                         )
                     )
                     .disabled(store.isWorking)
-                    Toggle(
-                        language.text(
-                            "Hiện notch quota trên cùng màn hình",
-                            "Show the quota notch at the top of the screen"
-                        ),
-                        isOn: Binding(
-                            get: { store.notchPanelEnabled },
-                            set: { store.setNotchPanelEnabled($0) }
-                        )
-                    )
-                    Text(language.text(
-                        "Rê vào notch rồi dừng ~0,3s để mở (rê ngang qua sẽ không mở) · ⌃⌥R hoặc Esc đóng.",
-                        "Hover and pause ~0.3s to open (drive-by sweeps won’t) · ⌃⌥R or Esc to close."
-                    ))
-                    .font(RosterSecondaryChrome.caption)
-                    .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(language.text(
+                            "Hiển thị trên thanh menu",
+                            "Menu bar display"
+                        ))
+                        .font(RosterSecondaryChrome.callout.weight(.medium))
+                        Picker(selection: $menuBarStyle) {
+                            ForEach(MenuBarDisplayStyle.allCases) { option in
+                                Text(option.title(in: language.language)).tag(option)
+                            }
+                        } label: {
+                            EmptyView()
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        Text(language.text(
+                            "Bấm chuột trái để mở bảng điều khiển, chuột phải để mở menu nhanh · ⌃⌥R để bật/tắt, Esc để đóng.",
+                            "Left-click opens the popover, right-click opens the quick menu · ⌃⌥R to toggle, Esc to close."
+                        ))
+                        .font(RosterSecondaryChrome.caption)
+                        .foregroundStyle(.secondary)
+                    }
 
                     Toggle(
                         language.text(
@@ -137,8 +144,8 @@ struct AutomationSettingsView: View {
                         isOn: $resetAsClock
                     )
                     Text(language.text(
-                        "Ví dụ 03:20 hoặc mai 01:00 trên notch thay vì ↺ 3H.",
-                        "e.g. 03:20 or tmrw 01:00 on the notch instead of ↺ 3H."
+                        "Ví dụ 03:20 hoặc mai 01:00 trên thanh menu thay vì ↺ 3H.",
+                        "e.g. 03:20 or tmrw 01:00 in the menu bar instead of ↺ 3H."
                     ))
                     .font(RosterSecondaryChrome.caption)
                     .foregroundStyle(.secondary)

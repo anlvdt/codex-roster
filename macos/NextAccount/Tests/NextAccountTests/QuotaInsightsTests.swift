@@ -18,9 +18,9 @@ import Testing
     #expect(label.contains("15") || label.contains("3:"))
 }
 
-@Test func notchVerificationMarksStaleUsage() {
+@Test func menuBarVerificationMarksStaleUsage() {
     let fetched = Date().addingTimeInterval(-20 * 60)
-    let verification: NotchQuotaVerification = .stale(ageSeconds: 20 * 60)
+    let verification: MenuBarQuotaVerification = .stale(ageSeconds: 20 * 60)
     #expect(verification.isStale)
     let caption = verification.caption(in: .english)
     #expect(caption?.contains("Stale") == true)

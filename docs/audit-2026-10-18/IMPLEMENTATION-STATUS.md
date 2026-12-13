@@ -122,7 +122,7 @@ Orca runtime hoạt động (run `run_35abe4633637`, coordinator terminal riêng
 6 worker Codex đầu tiên chạy 50 phút mà không ghi được file nào (429); toàn bộ đã được `worker-stop` + `worker-release`. WIP của họ được cứu vào `main` và hoàn thiện.
 
 **Hai cách mở lại worker song song** (cần bạn quyết):
-1. **Chuyển tài khoản Codex live** sang một account quota 100/100 trong roster (`khang22919a+r6@gmail.com`, `ellisususanr733@googlemail.com`, `mhmdyhm.raql+iff@googlemail.com`, `10220008+mediaynju@utc2eduvn.onmicrosoft.com`) — thao tác này đổi phiên `~/.codex` và có thể quit/relaunch ChatGPT Desktop.
+1. **Chuyển tài khoản Codex live** sang một account quota 100/100 trong roster (`account-1@example.invalid`, `account-2@example.invalid`, `account-3@example.invalid`, `account-4@example.invalid`) — thao tác này đổi phiên `~/.codex` và có thể quit/relaunch ChatGPT Desktop.
 2. **Cho phép subagent của DSH** làm phương án dự phòng (khác Orca) — mặc định tôi không dùng vì bạn yêu cầu `/orchestration`.
 
 ## 4. Giới hạn kiểm chứng

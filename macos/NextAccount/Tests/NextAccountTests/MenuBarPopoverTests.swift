@@ -65,8 +65,8 @@ private func menuBarTestAccount(
         resetAsClock: false,
         language: .english
     )
-    #expect(dualEN.title == "5h 84% · 7d 62%")
-    #expect(dualEN.symbolName == "bolt.circle.fill")
+    #expect(dualEN.title == "84%" && dualEN.detail == "wk 62%")
+    if case .hours(let levels) = dualEN.icon { #expect(levels.count == 5 && abs(levels[0] - 0.84) < 0.001) } else { Issue.record("Expected hour bars") }
     #expect(dualEN.tooltip.contains("user@example.invalid"))
 
     let primaryOnly = MenuBarStatusFormatter.format(
@@ -76,7 +76,7 @@ private func menuBarTestAccount(
         resetAsClock: false,
         language: .english
     )
-    #expect(primaryOnly.title == "84%")
+    #expect(primaryOnly.title == "84%" && primaryOnly.detail.isEmpty)
 
     let iconOnly = MenuBarStatusFormatter.format(
         snapshot: snapshot,
@@ -85,7 +85,7 @@ private func menuBarTestAccount(
         resetAsClock: false,
         language: .english
     )
-    #expect(iconOnly.title == "")
+    #expect(iconOnly.title.isEmpty && iconOnly.detail.isEmpty)
 
     let freeAccount = menuBarTestAccount(
         plan: "Free",
@@ -103,8 +103,8 @@ private func menuBarTestAccount(
         resetAsClock: false,
         language: .english
     )
-    #expect(freeFormatted.title == "1m 80%")
-    #expect(freeFormatted.symbolName == "exclamationmark.triangle.fill")
+    #expect(freeFormatted.title == "80%" && freeFormatted.detail.isEmpty)
+    #expect(freeFormatted.icon == .warning)
 }
 
 @Test func menuBarSnapshotHandlesNilAndStaleAccounts() {

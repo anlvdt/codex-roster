@@ -208,6 +208,8 @@ final class RosterWindowManager: NSObject, NSWindowDelegate {
         window.identifier = NSUserInterfaceItemIdentifier(id)
         window.title = title
         window.contentViewController = controller
+        // Assigning the controller shrinks the window to its minimum size.
+        if resizable { window.setContentSize(size) }
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()
@@ -249,6 +251,7 @@ final class MenuBarPopoverController: NSObject, NSPopoverDelegate {
     private var keyMonitor: Any?
     private var quotaFreshnessTimer: Timer?
     private var isBootstrapped = false
+    private var displayedStatus: MenuBarStatusFormatter.Output?
 
     @AppStorage("codex_roster_menubar_pinned_live") private var isPinnedLive = false
 
@@ -309,7 +312,8 @@ final class MenuBarPopoverController: NSObject, NSPopoverDelegate {
             },
             openBackupFlow: { [weak self] op in
                 self?.closePopover()
-                self?.windowManager.openConsole(tab: op == .export ? .exportBackup : .importBackup)
+                RosterConsoleSelection.shared.backupOperation = op
+                self?.windowManager.openConsole(tab: .backup)
             },
             openEditAccount: { [weak self] account in
                 self?.closePopover()
@@ -433,7 +437,8 @@ final class MenuBarPopoverController: NSObject, NSPopoverDelegate {
     func updateStatusItemDisplay() {
         guard let button = statusItem?.button else { return }
         let active = store.accounts.first { $0.isActive && !$0.archived }
-        let snapshot = MenuBarQuotaSnapshot(codex: active)
+        let emptyAt = QuotaTimeline.emptyDate(active: active, forecast: store.quotaForecast, now: .now)
+        let snapshot = MenuBarQuotaSnapshot(codex: active, emptyAt: emptyAt)
         let formatted = MenuBarStatusFormatter.format(
             snapshot: snapshot,
             style: RosterDisplayPreferences.menuBarStyle,
@@ -442,11 +447,13 @@ final class MenuBarPopoverController: NSObject, NSPopoverDelegate {
             language: language.language
         )
 
-        if let image = NSImage(systemSymbolName: formatted.symbolName, accessibilityDescription: "Codex Roster") {
-            image.isTemplate = true
-            button.image = image
+        // Re-setting identical content would redraw the menu bar every 30 seconds.
+        if formatted != displayedStatus {
+            displayedStatus = formatted
+            button.image = formatted.icon.image()
+            button.imagePosition = formatted.title.isEmpty ? .imageOnly : .imageLeading
+            button.attributedTitle = formatted.attributedTitle
         }
-        button.title = formatted.title.isEmpty ? "" : " " + formatted.title
         button.toolTip = formatted.tooltip
     }
 
@@ -519,7 +526,7 @@ final class MenuBarPopoverController: NSObject, NSPopoverDelegate {
         menu.addItem(withTitle: language.text("Thêm tài khoản…", "Add accounts…"), action: #selector(menuAddAccounts), keyEquivalent: "")
         menu.addItem(withTitle: language.text("Làm mới tất cả quota", "Refresh all quotas"), action: #selector(menuRefreshAll), keyEquivalent: "")
         menu.addItem(.separator())
-        menu.addItem(withTitle: language.text("Bảng điều khiển", "Roster Console"), action: #selector(menuOpenOperations), keyEquivalent: "")
+        menu.addItem(withTitle: language.text("Vận hành…", "Operations…"), action: #selector(menuOpenOperations), keyEquivalent: "")
         menu.addItem(withTitle: language.text("Cài đặt…", "Settings…"), action: #selector(menuOpenSettings), keyEquivalent: ",")
         menu.addItem(withTitle: language.text("Giới thiệu", "About"), action: #selector(menuOpenAbout), keyEquivalent: "")
         menu.addItem(.separator())

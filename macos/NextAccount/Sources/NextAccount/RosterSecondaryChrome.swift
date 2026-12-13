@@ -3,8 +3,10 @@ import SwiftUI
 /// Shared sizing and type scale for the secondary console (Settings / Operations / About / Backup).
 /// Keep every tab on the same ladder so Operations metrics do not out-shout Settings copy.
 enum RosterSecondaryChrome {
-    static let consoleWidth: CGFloat = 720
-    static let consoleHeight: CGFloat = 780
+    /// Sidebar + a pane as wide as the old single-column console (~700pt).
+    static let consoleWidth: CGFloat = 900
+    static let consoleHeight: CGFloat = 760
+    static let sidebarWidth: CGFloat = 196
     /// Legacy aliases kept so older call sites / previews still compile.
     static let windowWidth: CGFloat = consoleWidth
     static let settingsHeight: CGFloat = consoleHeight
@@ -113,10 +115,19 @@ enum RosterConsoleTab: String, CaseIterable, Identifiable {
         case .about:
             language.text("Giới thiệu", "About")
         case .exportBackup:
-            language.text("Xuất backup", "Export")
+            language.text("Xuất sao lưu", "Export")
         case .importBackup:
-            language.text("Nhập backup", "Import")
+            language.text("Nhập sao lưu", "Import")
         }
+    }
+
+    /// Order shown in the console sidebar; ⌘1…⌘5 follow it.
+    static let sidebarOrder: [RosterConsoleTab] = [.settings, .operations, .exportBackup, .importBackup, .about]
+
+    @MainActor
+    func shortcutHelp(in language: LanguageStore) -> String {
+        let index = (Self.sidebarOrder.firstIndex(of: self) ?? 0) + 1
+        return "\(title(in: language)) (⌘\(index))"
     }
 
     var systemImage: String {

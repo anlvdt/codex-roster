@@ -661,14 +661,14 @@ struct PrismQuickSwitchDeck: View {
         if !store.autoSwitchWhenExhausted {
             return store.autoResumeSession
                 ? language.text("Chỉ tiếp tục sau khi đổi tay", "Resume only after manual switch")
-                : language.text("Tắt — chỉ chuyển tay", "Off — manual switch only")
+                : language.text("Đang tắt, chỉ chuyển thủ công", "Off, manual switching only")
         }
         if store.isCheckingAutoSwitch {
             return language.text("Đang kiểm tra…", "Checking…")
         }
         switch store.autoSwitchState {
         case .some(.allAccountsExhausted):
-            return language.text("Tạm dừng — hết quota", "Paused — all exhausted")
+            return language.text("Tạm dừng, mọi tài khoản hết quota", "Paused, every account is out")
         case .some(.bankedResetAvailable(let account, let count, _)):
             return language.text("Banked ×\(count) · \(account)", "Banked ×\(count) · \(account)")
         case .some(.switched(let name)):
@@ -676,18 +676,20 @@ struct PrismQuickSwitchDeck: View {
         case .some(.switchingAccount), .some(.closingDesktop), .some(.relaunchingDesktop):
             return language.text("Đang chuyển…", "Switching…")
         case .some(.waitingForProcesses):
-            return language.text("Đóng ChatGPT thủ công", "Quit ChatGPT manually")
+            return language.text("Hãy tự đóng ChatGPT để chuyển", "Quit ChatGPT to finish switching")
         case .some(.generationInProgress):
-            return language.text("Chờ phiên yên…", "Waiting for idle…")
+            return language.text("Chờ Codex trả lời xong…", "Waiting for Codex to finish…")
         case .some(.waitingForLogin):
             return language.text("Tạm dừng khi đăng nhập", "Paused while signing in")
-        case .some(.desktopRelaunchFailed), .some(.checkFailed):
-            return language.text("Lỗi — thử lại", "Failed — retry")
+        case .some(.desktopRelaunchFailed):
+            return language.text("Không mở lại được Desktop", "Desktop did not relaunch")
+        case .some(.checkFailed):
+            return language.text("Kiểm tra quota thất bại", "Quota check failed")
         case .none:
             if let next = readyCandidates.first {
                 return language.text("Sẵn sàng → \(next.displayName)", "Ready → \(next.displayName)")
             }
-            return language.text("Theo dõi · active còn quota", "Monitoring · active has quota")
+            return language.text("Đang theo dõi quota", "Watching quota")
         }
     }
 
@@ -837,7 +839,7 @@ struct PrismQuickSwitchDeck: View {
                     filterTab(label: language.text("Tất cả", "All"), filter: .all)
                     filterTab(label: language.text("Sẵn sàng", "Ready"), filter: .triage(.ready))
                     if store.accounts.contains(where: { $0.hasDeferredAccessTokenRefresh }) {
-                        filterTab(label: language.text("Chưa XM", "Unverified"), filter: .deferredUnverified)
+                        filterTab(label: language.text("Chưa xác minh", "Unverified"), filter: .deferredUnverified)
                     }
                     if store.accounts.contains(where: { $0.triage == .needsAction }) {
                         filterTab(label: language.text("Cần xử lý", "Needs action"), filter: .triage(.needsAction))

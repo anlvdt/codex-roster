@@ -10,186 +10,131 @@ struct AutomationSettingsView: View {
     @AppStorage(RosterDisplayPreferences.menuBarStyleKey) private var menuBarStyle = MenuBarDisplayStyle.dualPercent
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: RosterSecondaryChrome.sectionSpacing) {
-                Label(language.text("Cài đặt", "Settings"), systemImage: "gearshape.2")
-                    .font(RosterSecondaryChrome.title)
-
-                LanguagePreferencePicker()
-                    .padding(14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        RosterSecondaryChrome.cardFill,
-                        in: RoundedRectangle(cornerRadius: RosterSecondaryChrome.cardRadius)
-                    )
-
-                settingsSection(
-                    title: language.text("Tự động hóa", "Automation"),
-                    caption: language.text(
-                        "Thanh menu giữ quota và chuyển nhanh; phần này chỉ bật/tắt hành vi nền.",
-                        "The menu bar owns quota and quick-switch; this panel only toggles background behavior."
-                    )
-                ) {
-                    Toggle(
-                        language.text(
-                            "Tự động kiểm tra cửa sổ quota đến hạn",
-                            "Automatically check due quota windows"
-                        ),
-                        isOn: Binding(
-                            get: { store.autoStartUsageWindows },
-                            set: { store.setAutoStartUsageWindows($0) }
-                        )
-                    )
-                    .disabled(store.isWorking)
-                    Text(language.text(
-                        "Quét nền các cửa sổ tuần đã đến hạn — không đăng nhập tài khoản nghỉ.",
-                        "Background scan of due weekly windows — does not sign into resting accounts."
-                    ))
-                    .font(RosterSecondaryChrome.caption)
-                    .foregroundStyle(.secondary)
-
-                    if store.isRefreshingQuotaInBackground {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.small)
-                            Text(language.text("Đang cập nhật quota…", "Updating quota…"))
-                        }
-                        .font(RosterSecondaryChrome.caption)
-                        .foregroundStyle(.secondary)
-                    } else if let lastQuotaRefreshAt = store.lastQuotaRefreshAt {
-                        Text(language.text(
-                            "Đã cập nhật \(lastQuotaRefreshAt.formatted(date: .omitted, time: .shortened))",
-                            "Updated \(lastQuotaRefreshAt.formatted(date: .omitted, time: .shortened))"
-                        ))
-                        .font(RosterSecondaryChrome.caption)
-                        .foregroundStyle(.secondary)
+        Form {
+            Section {
+                Picker(language.text("Ngôn ngữ", "Language"), selection: $language.preference) {
+                    ForEach(LanguagePreference.allCases) { option in
+                        Text(option.pickerLabel(in: language.language)).tag(option)
                     }
+                }
+            } footer: {
+                footnote(language.text(
+                    "Theo hệ thống: dùng ngôn ngữ ưu tiên trong Cài đặt Hệ thống → Ngôn ngữ & Vùng.",
+                    "System: follows Preferred Languages in System Settings → Language & Region."
+                ))
+            }
 
-                    Toggle(
-                        language.text(
-                            "Tự động chuyển khi hết quota",
-                            "Auto-switch when quota is exhausted"
-                        ),
-                        isOn: Binding(
-                            get: { store.autoSwitchWhenExhausted },
-                            set: { store.setAutoSwitchWhenExhausted($0) }
-                        )
-                    )
-                    .disabled(store.isBusyForActions || store.isCheckingAutoSwitch)
+            Section {
+                Toggle(isOn: Binding(
+                    get: { store.autoSwitchWhenExhausted },
+                    set: { store.setAutoSwitchWhenExhausted($0) }
+                )) {
+                    Text(language.text("Tự động chuyển khi hết quota", "Auto-switch when quota is exhausted"))
                     Text(language.text(
-                        "Hết quota → đóng ChatGPT → đổi ~/.codex → mở lại Desktop. Chi tiết xem Vận hành.",
-                        "Exhausted → quit ChatGPT → switch ~/.codex → relaunch Desktop. See Operations for details."
+                        "Đóng ChatGPT, đổi ~/.codex sang tài khoản còn quota rồi mở lại Desktop.",
+                        "Quits ChatGPT, points ~/.codex at an account with quota, then relaunches Desktop."
                     ))
-                    .font(RosterSecondaryChrome.caption)
-                    .foregroundStyle(.secondary)
+                }
+                .disabled(store.isBusyForActions || store.isCheckingAutoSwitch)
 
-                    Toggle(
-                        language.text("Tự khôi phục phiên (Auto-resume)", "Auto-resume session"),
-                        isOn: Binding(
-                            get: { store.autoResumeSession },
-                            set: { store.setAutoResumeSession($0) }
-                        )
-                    )
-                    .disabled(store.isBusyForActions)
+                Toggle(isOn: Binding(
+                    get: { store.autoResumeSession },
+                    set: { store.setAutoResumeSession($0) }
+                )) {
+                    Text(language.text("Tự tiếp tục hội thoại", "Auto-resume conversations"))
                     Text(language.text(
-                        "Sau khi tự chuyển tài khoản hoặc quota phục hồi: chỉ tiếp tục cuộc hội thoại có lỗi usage-limit đã xác nhận trong ~6 giờ. Bỏ qua phiên đang chạy, đã hoàn tất hoặc dừng thủ công. Mở lại Roster bình thường không tự gửi tin. Nếu hàng đợi đang tạm dừng, dùng Resume trong Codex; Roster chỉ tự nhấn khi xác định được đúng thread và có quyền Accessibility.",
-                        "After auto-switch or quota recovery: continue only confirmed usage-limit conversations within ~6 hours. Skip running, completed and manually stopped sessions. An ordinary Roster relaunch does not send messages. Use native Resume for a paused queue; Roster presses it only for a verified thread with Accessibility available."
+                        "Chỉ tiếp tục hội thoại dừng vì hết quota trong ~6 giờ qua. Bỏ qua phiên đang chạy, đã xong hoặc bạn tự dừng.",
+                        "Continues only conversations stopped by a usage limit in the last ~6 hours. Skips running, finished and manually stopped ones."
                     ))
-                    .font(RosterSecondaryChrome.caption)
-                    .foregroundStyle(.secondary)
+                }
+                .disabled(store.isBusyForActions)
+
+                Toggle(isOn: Binding(
+                    get: { store.autoStartUsageWindows },
+                    set: { store.setAutoStartUsageWindows($0) }
+                )) {
+                    Text(language.text("Tự kiểm tra cửa sổ quota đến hạn", "Check due quota windows automatically"))
+                    Text(quotaRefreshStatus)
+                }
+                .disabled(store.isWorking)
+            } header: {
+                Text(language.text("Tự động hóa", "Automation"))
+            } footer: {
+                footnote(language.text(
+                    "Mở lại Roster bình thường không tự gửi tin. Nếu hàng đợi Codex đang tạm dừng, Roster chỉ tự nhấn Resume khi xác định đúng thread và có quyền Trợ năng (Accessibility).",
+                    "An ordinary Roster relaunch never sends messages. For a paused Codex queue, Roster presses Resume only for a verified thread with Accessibility access."
+                ))
+            }
+
+            Section {
+                Toggle(
+                    language.text("Mở Codex Roster khi đăng nhập macOS", "Open Codex Roster at login"),
+                    isOn: Binding(
+                        get: { store.launchAtLoginEnabled },
+                        set: { store.setLaunchAtLogin($0) }
+                    )
+                )
+                .disabled(store.isWorking)
+
+                Picker(language.text("Hiển thị trên thanh menu", "Menu bar display"), selection: $menuBarStyle) {
+                    ForEach(MenuBarDisplayStyle.allCases) { option in
+                        Text(option.title(in: language.language)).tag(option)
+                    }
                 }
 
-                settingsSection(
-                    title: language.text("Giao diện & khởi động", "Appearance & launch"),
-                    caption: nil
-                ) {
-                    Toggle(
-                        language.text(
-                            "Mở Codex Roster khi đăng nhập macOS",
-                            "Open Codex Roster at login"
-                        ),
-                        isOn: Binding(
-                            get: { store.launchAtLoginEnabled },
-                            set: { store.setLaunchAtLogin($0) }
-                        )
-                    )
-                    .disabled(store.isWorking)
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(language.text(
-                            "Hiển thị trên thanh menu",
-                            "Menu bar display"
-                        ))
-                        .font(RosterSecondaryChrome.callout.weight(.medium))
-                        Picker(selection: $menuBarStyle) {
-                            ForEach(MenuBarDisplayStyle.allCases) { option in
-                                Text(option.title(in: language.language)).tag(option)
-                            }
-                        } label: {
-                            EmptyView()
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
-                        Text(language.text(
-                            "Bấm chuột trái để mở bảng điều khiển, chuột phải để mở menu nhanh · ⌃⌥R để bật/tắt, Esc để đóng.",
-                            "Left-click opens the popover, right-click opens the quick menu · ⌃⌥R to toggle, Esc to close."
-                        ))
-                        .font(RosterSecondaryChrome.caption)
-                        .foregroundStyle(.secondary)
-                    }
-
-                    Toggle(
-                        language.text(
-                            "Hiện giờ reset (thay vì đếm ngược)",
-                            "Show reset as clock time (instead of countdown)"
-                        ),
-                        isOn: $resetAsClock
-                    )
+                Toggle(isOn: $resetAsClock) {
+                    Text(language.text("Hiện giờ reset thay vì đếm ngược", "Show reset as clock time"))
                     Text(language.text(
-                        "Ví dụ 03:20 hoặc mai 01:00 trên thanh menu thay vì ↺ 3H.",
-                        "e.g. 03:20 or tmrw 01:00 in the menu bar instead of ↺ 3H."
+                        "Ví dụ 03:20 hoặc mai 01:00 thay vì ↺ 3H.",
+                        "e.g. 03:20 or tmrw 01:00 instead of ↺ 3H."
                     ))
-                    .font(RosterSecondaryChrome.caption)
-                    .foregroundStyle(.secondary)
                 }
+            } header: {
+                Text(language.text("Giao diện & khởi động", "Appearance & launch"))
+            } footer: {
+                footnote(language.text(
+                    "Bấm trái biểu tượng để mở bảng nhanh, bấm phải để mở menu. ⌃⌥R bật/tắt bảng nhanh, Esc để đóng.",
+                    "Left-click the icon for the popover, right-click for the quick menu. ⌃⌥R toggles the popover, Esc closes it."
+                ))
+            }
 
-                settingsSection(
-                    title: language.text("Bảo trì", "Maintenance"),
-                    caption: language.text(
-                        "Sao lưu đầy đủ được mã hóa bằng Keychain máy này (tối đa 5 bản).",
-                        "Full backups are encrypted with this Mac's Keychain key (keeps 5)."
-                    )
-                ) {
-                    HStack {
-                        Button(language.text("Kiểm tra ngay", "Run refresh check now")) {
-                            store.runUsageWindowCheck()
-                        }
-                        .disabled(store.isBusyForActions || store.isCheckingAutoSwitch)
+            Section {
+                LabeledContent(language.text("Kiểm tra quota ngay", "Check quota now")) {
+                    HStack(spacing: 8) {
                         if store.autoSwitchWhenExhausted {
                             Button(language.text("Kiểm tra & chuyển", "Check & switch")) {
                                 store.runAutoSwitchCheck()
                             }
-                            .disabled(store.isBusyForActions || store.isCheckingAutoSwitch)
                         }
-                        Spacer()
+                        Button(language.text("Kiểm tra", "Check")) {
+                            store.runUsageWindowCheck()
+                        }
                     }
-                    .controlSize(.small)
+                    .disabled(store.isBusyForActions || store.isCheckingAutoSwitch)
+                }
 
-                    HStack {
-                        Button(language.text("Khôi phục tài khoản cũ", "Recover older accounts")) {
+                LabeledContent(language.text("Khôi phục", "Recovery")) {
+                    HStack(spacing: 8) {
+                        Button(language.text("Tài khoản cũ", "Older accounts")) {
                             store.recoverLegacySnapshots()
                         }
-                        .disabled(store.isWorking)
-                        Button(language.text("Khôi phục phiên sao lưu", "Restore saved sessions")) {
+                        Button(language.text("Phiên đã sao lưu…", "Saved sessions…")) {
                             confirmingFullBackupRestore = true
                         }
-                        .disabled(store.isWorking)
-                        Spacer()
                     }
-                    .controlSize(.small)
+                    .disabled(store.isWorking)
                 }
+            } header: {
+                Text(language.text("Bảo trì", "Maintenance"))
+            } footer: {
+                footnote(language.text(
+                    "Bản sao lưu đầy đủ được mã hóa bằng khóa Keychain của máy này; giữ 5 bản gần nhất.",
+                    "Full backups are encrypted with this Mac's Keychain key; the latest 5 are kept."
+                ))
             }
-            .rosterSecondaryPadding()
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .formStyle(.grouped)
+        .controlSize(.regular)
         .rosterSecondaryContent()
         .confirmationDialog(
             language.text("Khôi phục phiên sao lưu?", "Restore saved sessions?"),
@@ -208,28 +153,26 @@ struct AutomationSettingsView: View {
         }
     }
 
-    @ViewBuilder
-    private func settingsSection<Content: View>(
-        title: String,
-        caption: String?,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        VStack(alignment: .leading, spacing: RosterSecondaryChrome.blockSpacing) {
-            Text(title)
-                .font(RosterSecondaryChrome.section)
-            if let caption {
-                Text(caption)
-                    .font(RosterSecondaryChrome.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            content()
+    private var quotaRefreshStatus: String {
+        if store.isRefreshingQuotaInBackground {
+            return language.text("Đang cập nhật quota…", "Updating quota…")
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RosterSecondaryChrome.cardFill,
-            in: RoundedRectangle(cornerRadius: RosterSecondaryChrome.cardRadius)
+        if let last = store.lastQuotaRefreshAt {
+            return language.text(
+                "Quét nền, không đăng nhập tài khoản nghỉ. Cập nhật lúc \(last.formatted(date: .omitted, time: .shortened)).",
+                "Background scan, never signs into resting accounts. Updated \(last.formatted(date: .omitted, time: .shortened))."
+            )
+        }
+        return language.text(
+            "Quét nền, không đăng nhập tài khoản nghỉ.",
+            "Background scan, never signs into resting accounts."
         )
+    }
+
+    private func footnote(_ text: String) -> some View {
+        Text(text)
+            .font(RosterSecondaryChrome.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }

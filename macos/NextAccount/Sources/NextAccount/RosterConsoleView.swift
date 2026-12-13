@@ -1,30 +1,21 @@
 import AppKit
 import SwiftUI
 
-/// Single tabbed hub for Settings / Operations / About / Backup (replaces multiple popup windows).
+/// Single console window: a native sidebar for Settings / Operations / Backup / About.
 struct RosterConsoleView: View {
     @EnvironmentObject private var store: AccountStore
     @EnvironmentObject private var language: LanguageStore
     @ObservedObject private var selection = RosterConsoleSelection.shared
 
     var body: some View {
-        VStack(spacing: 0) {
-            consoleTabBar
-            if let toast = store.toast {
-                RosterToastBanner(toast: toast) { store.toast = nil }
-                Divider()
-            }
-            if let warning = store.statusWarnings.first {
-                RosterToastBanner(
-                    toast: RosterToast(text: warning, kind: .failure),
-                    dismiss: { store.dismissStatusWarnings() }
-                )
-                Divider()
-            }
+        HStack(spacing: 0) {
+            consoleSidebar
+                .frame(width: RosterSecondaryChrome.sidebarWidth)
             Divider()
             tabContent
                 .rosterConsoleTypography()
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .overlay(alignment: .bottom) { consoleNotices }
         }
         .frame(
             minWidth: RosterSecondaryChrome.consoleWidth,
@@ -33,6 +24,8 @@ struct RosterConsoleView: View {
             idealHeight: RosterSecondaryChrome.consoleHeight
         )
         .background(.background)
+        .background { tabShortcuts }
+        .animation(RosterSecondaryChrome.disclosureSpring, value: store.toast?.id)
         .alert("Codex Roster", isPresented: Binding(
             get: { store.errorMessage != nil },
             set: { if !$0 { store.errorMessage = nil } }
@@ -60,62 +53,67 @@ struct RosterConsoleView: View {
         }
     }
 
-    private var consoleTabBar: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(language.text("Bảng điều khiển", "Roster Console"))
-                .font(RosterSecondaryChrome.footnote.weight(.semibold))
-                .foregroundStyle(.secondary)
-
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 6) {
-                    ForEach(RosterConsoleTab.allCases) { tab in
-                        tabButton(tab)
-                    }
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        ForEach(Array(RosterConsoleTab.allCases.prefix(3))) { tab in
-                            tabButton(tab)
-                        }
-                    }
-                    HStack(spacing: 6) {
-                        ForEach(Array(RosterConsoleTab.allCases.suffix(3))) { tab in
-                            tabButton(tab)
-                        }
-                    }
-                }
+    /// Native source list, grouped the way System Settings groups its panes:
+    /// everyday panes first, the two backup directions together, About last.
+    private var consoleSidebar: some View {
+        List(selection: Binding(
+            get: { selection.tab },
+            set: { selection.select($0) }
+        )) {
+            Section(language.text("Chung", "General")) {
+                sidebarRow(.settings)
+                sidebarRow(.operations)
+            }
+            Section(language.text("Sao lưu", "Backup")) {
+                sidebarRow(.exportBackup)
+                sidebarRow(.importBackup)
+            }
+            Section {
+                sidebarRow(.about)
             }
         }
-        .padding(.horizontal, RosterSecondaryChrome.contentPadding)
-        .padding(.vertical, 12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RosterSecondaryChrome.cardFill)
-        .accessibilityElement(children: .contain)
+        .listStyle(.sidebar)
         .accessibilityLabel(language.text("Bảng điều khiển", "Roster Console"))
     }
 
-    @ViewBuilder
-    private func tabButton(_ tab: RosterConsoleTab) -> some View {
-        let isSelected = selection.tab == tab
-        Button {
-            PrismTheme.triggerHaptic()
-            selection.select(tab)
-        } label: {
-            Label(tab.title(in: language), systemImage: tab.systemImage)
-                .font(RosterSecondaryChrome.footnote.weight(isSelected ? .semibold : .regular))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .frame(maxWidth: .infinity)
-                .background(
-                    isSelected ? Color.accentColor.opacity(0.16) : Color.clear,
-                    in: Capsule()
-                )
-                .foregroundStyle(isSelected ? .primary : .secondary)
+    private func sidebarRow(_ tab: RosterConsoleTab) -> some View {
+        Label(tab.title(in: language), systemImage: tab.systemImage)
+            .help(tab.shortcutHelp(in: language))
+            .tag(tab)
+    }
+
+    /// ⌘1…⌘5 follow the sidebar order. Zero-size buttons keep the shortcuts live
+    /// without adding anything visible or to the accessibility tree.
+    private var tabShortcuts: some View {
+        ZStack {
+            ForEach(RosterConsoleTab.sidebarOrder.indices, id: \.self) { index in
+                Button("") { selection.select(RosterConsoleTab.sidebarOrder[index]) }
+                    .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
+            }
         }
-        .buttonStyle(.plain)
-        .pointingHandCursor()
-        .help(tab.title(in: language))
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .frame(width: 0, height: 0)
+        .opacity(0)
+        .accessibilityHidden(true)
+    }
+
+    /// Toasts float over the pane instead of pushing the whole page down.
+    @ViewBuilder
+    private var consoleNotices: some View {
+        VStack(spacing: 6) {
+            if let warning = store.statusWarnings.first {
+                RosterToastBanner(
+                    toast: RosterToast(text: warning, kind: .failure),
+                    dismiss: { store.dismissStatusWarnings() }
+                )
+            }
+            if let toast = store.toast {
+                RosterToastBanner(toast: toast) { store.toast = nil }
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .frame(maxWidth: 520)
+        .padding(.horizontal, RosterSecondaryChrome.contentPadding)
+        .padding(.bottom, 16)
     }
 
     @ViewBuilder
@@ -187,14 +185,22 @@ struct RosterToastBanner: View {
             Spacer(minLength: 8)
             Button(action: dismiss) {
                 Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
                     .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(language.text("Đóng thông báo", "Dismiss notification"))
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Color(nsColor: .controlBackgroundColor))
+        .padding(.vertical, 9)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.5)
+        )
+        .shadow(color: .black.opacity(0.12), radius: 10, y: 3)
         .accessibilityElement(children: .combine)
     }
 }

@@ -251,7 +251,6 @@ final class MenuBarPopoverController: NSObject, NSPopoverDelegate {
     private var isBootstrapped = false
 
     @AppStorage("codex_roster_menubar_pinned_live") private var isPinnedLive = false
-    @AppStorage(MenuBarRosterLayout.rosterExpandedKey) private var isRosterExpanded = false
 
     init(
         store: AccountStore,
@@ -327,6 +326,8 @@ final class MenuBarPopoverController: NSObject, NSPopoverDelegate {
         .environment(\.locale, language.language.locale)
 
         let controller = NSHostingController(rootView: AnyView(root))
+        // The deck knows its own size (open row, search, longer headline).
+        controller.sizingOptions = [.preferredContentSize]
         hostingController = controller
         popover.contentViewController = controller
     }
@@ -336,7 +337,6 @@ final class MenuBarPopoverController: NSObject, NSPopoverDelegate {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 self?.updateStatusItemDisplay()
-                self?.updatePopoverSize()
             }
             .store(in: &cancellables)
 
@@ -375,7 +375,6 @@ final class MenuBarPopoverController: NSObject, NSPopoverDelegate {
             Task { @MainActor in
                 self?.updateStatusItemDisplay()
                 self?.updatePopoverBehavior()
-                self?.updatePopoverSize()
             }
         })
         observers.append(center.addObserver(forName: .toggleMenuBarPopover, object: nil, queue: .main) { [weak self] _ in
@@ -474,7 +473,6 @@ final class MenuBarPopoverController: NSObject, NSPopoverDelegate {
     func showPopover() {
         guard let button = statusItem?.button else { return }
         updatePopoverBehavior()
-        updatePopoverSize()
         NSApplication.shared.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         installEscapeMonitor()
@@ -493,23 +491,12 @@ final class MenuBarPopoverController: NSObject, NSPopoverDelegate {
         popover.behavior = (isPinnedLive || store.isSwitching) ? .applicationDefined : .transient
     }
 
-    private func updatePopoverSize() {
-        let width = MenuBarRosterLayout.popoverWidth(expanded: isRosterExpanded)
-        let count = store.accounts.filter { !$0.archived }.count
-        let sectionCounts = MenuBarRosterLayout.planSectionAccountCounts(from: store.accounts.filter { !$0.archived })
-        let hasCaption = store.sessionResumeCaption != nil || !NextAction.resolve(in: store).isAllClear
-        let height = MenuBarRosterLayout.deckHeight(
-            sectionCounts: count > 0 ? sectionCounts : [],
-            expanded: isRosterExpanded,
-            hasNextActionCaption: hasCaption
-        )
-        popover.contentSize = NSSize(width: width, height: height)
-    }
-
     private func installEscapeMonitor() {
         guard keyMonitor == nil else { return }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard event.keyCode == 53, let self, self.popover.isShown else { return event }
+            // While typing in the search field, Escape only leaves the search.
+            if self.hostingController?.view.window?.firstResponder is NSTextView { return event }
             Task { @MainActor in self.closePopover() }
             return nil
         }

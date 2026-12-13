@@ -51,7 +51,7 @@ enum PrismTheme {
     static var labelSecondary: Color { Color(nsColor: .secondaryLabelColor) }
 
     /// Adaptive foreground & surface tokens usable on both Dark and Light macOS popovers.
-    private static func adaptiveColor(light: NSColor, dark: NSColor) -> Color {
+    static func adaptiveColor(light: NSColor, dark: NSColor) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
             let isDark = appearance.bestMatch(from: [
                 .darkAqua, .vibrantDark,

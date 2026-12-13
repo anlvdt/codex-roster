@@ -73,23 +73,6 @@ import Testing
     #expect(QuotaWindowForecast.humanize(-5, vietnamese: false) == "0m")
 }
 
-@Test func runwayFlagsWhenTheWindowDiesBeforeItsReset() {
-    let willDrain = QuotaRunway(minutesToEmpty: 30, minutesUntilReset: 120, confidence: "high")
-    #expect(willDrain.runsOutBeforeReset)
-    #expect(abs(willDrain.fraction - 0.25) < 0.0001)
-
-    let survives = QuotaRunway(minutesToEmpty: 240, minutesUntilReset: 120, confidence: "high")
-    #expect(!survives.runsOutBeforeReset)
-    #expect(survives.fraction == 1, "the marker must clamp at the end of the bar")
-}
-
-@Test func runwayFractionNeverGoesNegativeOrAboveOne() {
-    let zero = QuotaRunway(minutesToEmpty: 0, minutesUntilReset: 60, confidence: "low")
-    #expect(zero.fraction == 0)
-    let overrun = QuotaRunway(minutesToEmpty: 600, minutesUntilReset: 60, confidence: "medium")
-    #expect(overrun.fraction == 1)
-}
-
 @Test func archivedFilterHidesArchivedRowsFromTheDefaultList() {
     let active = SavedAccount(
         id: UUID(uuidString: "11111111-1111-1111-1111-111111111111")!,

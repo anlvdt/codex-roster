@@ -123,6 +123,20 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         NotificationCenter.default.post(name: .showDashboard, object: nil)
         return true
     }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        // Returning from Privacy › Accessibility after a re-sign should finish
+        // any owned queues that were waiting on the Resume press. Call the store
+        // directly: no SwiftUI scene is guaranteed to be alive in this menu-bar
+        // app. Opening the popover also activates it, so stay silent until
+        // access is granted instead of reopening System Settings every time.
+        guard CodexComposerPlay.isTrusted else { return }
+        pendingDependencies?.0.retryPendingResumePressesIfPossible()
+    }
+
+    // The distributed observer lives for the whole process: AppDelegate is
+    // owned by the app for its lifetime, so there is nothing to tear down and a
+    // nonisolated deinit cannot touch main-actor state.
 }
 
 private let dashboardCardFill = AnyShapeStyle(.ultraThinMaterial)
@@ -268,7 +282,9 @@ struct CodexRosterApp: App {
 enum NextAction {
     case addAccount
     case switchTo(SavedAccount)
-    case redeemBankedReset(SavedAccount)
+    case redeemBankedReset(SavedAccount, advice: RedeemResetAdvice)
+    /// Banked is available, but a natural window resets soon — advise waiting.
+    case preferWaitOverBankedReset(SavedAccount, advice: RedeemResetAdvice)
     case waitForReset(SavedAccount)
     case signIn([SavedAccount])
     case recover(SavedAccount)
@@ -282,6 +298,13 @@ enum NextAction {
     var isAllClear: Bool {
         if case .allClear = self { return true }
         return false
+    }
+
+    var isBankedResetAdvice: Bool {
+        switch self {
+        case .redeemBankedReset, .preferWaitOverBankedReset: true
+        default: false
+        }
     }
 
     /// Priority order: being blocked *right now* outranks housekeeping on other
@@ -301,7 +324,15 @@ enum NextAction {
         if needsReplacement {
             if let candidate = ready.first { return .switchTo(candidate) }
             if let banked = store.sortedAccounts(resting.filter(\.restingHasBankedReset)).first {
-                return .redeemBankedReset(banked)
+                let advice = RedeemResetAdvice.evaluate(
+                    fiveHour: banked.usage?.fiveHour,
+                    weekly: banked.usage?.weekly,
+                    banked: banked.usage?.bankedResets
+                )
+                if case .waitForNatural = advice {
+                    return .preferWaitOverBankedReset(banked, advice: advice)
+                }
+                return .redeemBankedReset(banked, advice: advice)
             }
             if !signIn.isEmpty { return .signIn(signIn) }
             if let soonest = soonestReset(among: resting) { return .waitForReset(soonest) }
@@ -346,8 +377,18 @@ enum NextAction {
             language.text("Thêm tài khoản đầu tiên", "Add your first account")
         case .switchTo(let account):
             language.text("Chuyển sang \(account.displayName)", "Switch to \(account.displayName)")
-        case .redeemBankedReset(let account):
-            language.text("Dùng banked reset của \(account.displayName)", "Redeem \(account.displayName)'s banked reset")
+        case .redeemBankedReset(let account, let advice):
+            advice.headline(
+                language: language.language,
+                accountName: account.displayName,
+                bankedCount: account.bankedResetCount
+            )
+        case .preferWaitOverBankedReset(let account, let advice):
+            advice.headline(
+                language: language.language,
+                accountName: account.displayName,
+                bankedCount: account.bankedResetCount
+            )
         case .waitForReset:
             language.text("Tất cả tài khoản đang nghỉ", "Every account is resting")
         case .signIn(let accounts):
@@ -379,10 +420,12 @@ enum NextAction {
                 "Phiên hiện tại không dùng được; \(account.displayName) còn \(Self.quotaSummary(account, language: language)).",
                 "The current session is unusable; \(account.displayName) has \(Self.quotaSummary(account, language: language))."
             )
-        case .redeemBankedReset(let account):
-            language.text(
-                "Không còn tài khoản nào còn quota. \(account.displayName) giữ \(account.bankedResetCount) banked reset — chuyển sang rồi redeem trong Codex.",
-                "No account has quota left. \(account.displayName) holds \(account.bankedResetCount) banked reset — switch there, then redeem it inside Codex."
+        case .redeemBankedReset(let account, let advice),
+             .preferWaitOverBankedReset(let account, let advice):
+            advice.detail(
+                language: language.language,
+                accountName: account.displayName,
+                bankedCount: account.bankedResetCount
             )
         case .waitForReset(let account):
             language.text(
@@ -434,7 +477,7 @@ enum NextAction {
             return "\(head) · \(Self.resetSummary(account, language: language))"
         case .switchTo(let account):
             return "\(head) · \(Self.quotaSummary(account, language: language))"
-        case .redeemBankedReset(let account):
+        case .redeemBankedReset(let account, _), .preferWaitOverBankedReset(let account, _):
             let count = account.bankedResetCount
             return "\(head) · ×\(count)"
         case .switchBeforeDry(let account):
@@ -509,6 +552,7 @@ struct NextActionBanner: View {
         case .addAccount: "person.badge.plus"
         case .switchTo: "arrow.left.arrow.right.circle.fill"
         case .redeemBankedReset: "arrow.counterclockwise.circle.fill"
+        case .preferWaitOverBankedReset: "hourglass.circle.fill"
         case .waitForReset: "hourglass"
         case .signIn: "person.crop.circle.badge.exclamationmark"
         case .recover: "externaldrive.badge.exclamationmark"
@@ -522,7 +566,7 @@ struct NextActionBanner: View {
         switch action {
         case .addAccount: .accentColor
         case .switchTo, .redeemBankedReset: .accentColor
-        case .waitForReset: .orange
+        case .preferWaitOverBankedReset, .waitForReset: .orange
         case .signIn: .orange
         case .recover: .red
         case .retryQuota: .orange
@@ -540,12 +584,21 @@ struct NextActionBanner: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(store.isWorking)
-        case .switchTo(let account), .redeemBankedReset(let account), .switchBeforeDry(let account):
+        case .switchTo(let account), .redeemBankedReset(let account, _), .switchBeforeDry(let account):
             Button(language.text("Chuyển", "Switch")) {
                 store.activate(account, force: true)
             }
             .buttonStyle(.borderedProminent)
             .disabled(store.isBusyForActions)
+        case .preferWaitOverBankedReset(let account, _):
+            HStack(spacing: 8) {
+                Button(language.text("Chờ", "Wait")) { selection = account.id }
+                Button(language.text("Vẫn dùng banked", "Redeem anyway")) {
+                    store.activate(account, force: true)
+                }
+                .buttonStyle(.bordered)
+                .disabled(store.isBusyForActions)
+            }
         case .waitForReset(let account):
             Button(language.text("Xem chi tiết", "View details")) { selection = account.id }
         case .signIn(let accounts):

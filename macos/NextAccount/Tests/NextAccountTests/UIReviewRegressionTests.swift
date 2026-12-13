@@ -17,28 +17,16 @@ private func uiReviewCodexAccount(archived: Bool, active: Bool = false) -> Saved
         + (0..<8).map { _ in uiReviewCodexAccount(archived: true) }
     let all = MenuBarDisplayedRoster(accounts: accounts, filter: .all)
     #expect(all.accounts.count == 2, "the default list hides archived rows")
-    #expect(all.sectionCounts == [2])
-    #expect(MenuBarRosterLayout.rosterGridHeight(sectionCounts: all.sectionCounts,
-        expanded: true, maximumHeight: 10_000) == 68)
-    #expect(!MenuBarRosterLayout.needsRosterScroll(sectionCounts: all.sectionCounts,
-        expanded: true, maximumHeight: 300))
 
     let active = MenuBarDisplayedRoster(accounts: accounts, filter: .triage(.active))
     #expect(active.accounts.map(\.id) == [accounts[0].id])
-    #expect(MenuBarRosterLayout.rosterGridHeight(sectionCounts: active.sectionCounts,
-        expanded: true, maximumHeight: 10_000) == 68)
 
     let archived = MenuBarDisplayedRoster(accounts: accounts, filter: .triage(.archived))
-    #expect(archived.accounts.count == 8 && archived.sectionCounts == [8])
-    #expect(MenuBarRosterLayout.rosterGridHeight(sectionCounts: archived.sectionCounts,
-        expanded: true, maximumHeight: 10_000) == 278)
-    #expect(MenuBarRosterLayout.needsRosterScroll(sectionCounts: archived.sectionCounts,
-        expanded: true, maximumHeight: 250))
+    #expect(archived.accounts.count == 8)
+    let sections = RosterTimelineSection.sections(from: archived.accounts, includeActive: false, now: Date())
+    #expect(sections.map(\.kind) == [.archived])
 
-    let empty = MenuBarDisplayedRoster(accounts: accounts, filter: .triage(.ready))
-    #expect(empty.accounts.isEmpty && empty.sectionCounts.isEmpty)
-    #expect(MenuBarRosterLayout.rosterGridHeight(sectionCounts: empty.sectionCounts,
-        expanded: true, maximumHeight: 10_000) == 68)
+    #expect(MenuBarDisplayedRoster(accounts: accounts, filter: .triage(.ready)).accounts.isEmpty)
 }
 
 @Test func uiReviewReloginQueueCannotReplaceThePresentedAccount() {

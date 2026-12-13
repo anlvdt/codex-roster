@@ -1964,8 +1964,23 @@ final class AccountStore: ObservableObject {
         }
         switch CodexResumePolicy.readQueue(threadID: threadID) {
         case .owned:
-            _ = await CodexComposerPlay.press(threadID: threadID, log: { self.logSessionResume($0) })
-            logSessionResume("existing Roster continuation retained; no duplicate queued")
+            // Prefer Accessibility first — re-queueing would duplicate. CLI
+            // `--resume` is a one-shot fallback when Desktop has no writer yet.
+            let pressed = await CodexComposerPlay.press(threadID: threadID, log: { self.logSessionResume($0) })
+            if pressed {
+                logSessionResume("existing Roster continuation retained; pressed=true")
+                clearPendingResumePress(threadID: threadID)
+                return true
+            }
+            let daemon = await resumeOwnedQueueViaCLI(threadID: threadID)
+            logSessionResume(
+                "existing Roster continuation retained; pressed=false daemonResume=\(daemon)"
+            )
+            if daemon {
+                clearPendingResumePress(threadID: threadID)
+            } else {
+                scheduleDeferredResumePress(threadID: threadID)
+            }
             return true
         case .blocked, .unavailable:
             logSessionResume("auto-resume skipped: existing user queue or unreadable native queue; use native Resume")
@@ -1975,14 +1990,34 @@ final class AccountStore: ObservableObject {
         for binary in codexCLIBinaries where FileManager.default.isExecutableFile(atPath: binary) {
             let outcome = await runProcessCapturingOutput(
                 executable: binary,
-                arguments: ["queue", "--thread", threadID, "--message", CodexResumePolicy.message(threadID)],
+                arguments: [
+                    "queue",
+                    "--thread", threadID,
+                    "--message", CodexResumePolicy.message(threadID),
+                    "--resume",
+                ],
                 timeoutSeconds: 20
             )
             switch outcome {
             case let .exited(status, stdout, stderr):
-                if status == 0, (stdout + stderr).localizedCaseInsensitiveContains("Queued message") {
+                let combined = stdout + stderr
+                if status == 0, combined.localizedCaseInsensitiveContains("Queued message") {
+                    let daemonResumed = !combined.localizedCaseInsensitiveContains("could not resume")
+                        && !combined.localizedCaseInsensitiveContains("failed to resume")
+                        && CodexResumePolicy.readQueue(threadID: threadID) != .owned
+                    if daemonResumed {
+                        logSessionResume("continuation queued+resumed via daemon; turn start likely")
+                        clearPendingResumePress(threadID: threadID)
+                        return true
+                    }
+                    logSessionResume(
+                        "continuation queued; daemon resume incomplete (\(combined.split(separator: "\n").first.map(String.init) ?? "no detail")) — trying native Resume"
+                    )
                     let requested = await CodexComposerPlay.press(threadID: threadID, log: { self.logSessionResume($0) })
-                    logSessionResume("continuation queued; native Resume requested=\(requested); turn start not confirmed")
+                    logSessionResume("native Resume requested=\(requested); turn start not confirmed")
+                    if !requested {
+                        scheduleDeferredResumePress(threadID: threadID)
+                    }
                     return true
                 }
                 // An unsuccessful response can still follow acceptance. Do not enqueue twice.
@@ -1998,6 +2033,41 @@ final class AccountStore: ObservableObject {
         return false
     }
 
+    /// Re-issue our marked continue with `--resume` without inventing a new
+    /// user draft. Safe while the sqlite queue is already Roster-owned.
+    private func resumeOwnedQueueViaCLI(threadID: String) async -> Bool {
+        for binary in codexCLIBinaries where FileManager.default.isExecutableFile(atPath: binary) {
+            let outcome = await runProcessCapturingOutput(
+                executable: binary,
+                arguments: [
+                    "queue",
+                    "--thread", threadID,
+                    "--message", CodexResumePolicy.message(threadID),
+                    "--resume",
+                ],
+                timeoutSeconds: 20
+            )
+            switch outcome {
+            case let .exited(status, stdout, stderr):
+                let combined = stdout + stderr
+                logSessionResume(
+                    "owned-queue --resume exit=\(status) detail=\(combined.split(separator: "\n").first.map(String.init) ?? "-")"
+                )
+                guard status == 0 else { return false }
+                if combined.localizedCaseInsensitiveContains("could not resume")
+                    || combined.localizedCaseInsensitiveContains("failed to resume") {
+                    return false
+                }
+                // Success: either queue drained or daemon accepted resume.
+                return CodexResumePolicy.readQueue(threadID: threadID) != .owned
+                    || !combined.localizedCaseInsensitiveContains("Warning:")
+            case .stillRunning, .failedToStart:
+                continue
+            }
+        }
+        return false
+    }
+
     private var codexCLIBinaries: [String] {
         [
             FileManager.default.homeDirectoryForCurrentUser
@@ -2005,6 +2075,115 @@ final class AccountStore: ObservableObject {
             "/opt/homebrew/bin/codex",
             "/usr/local/bin/codex",
         ]
+    }
+
+    private static let pendingResumePressKey = "codexRoster.pendingResumePressThreadIDs"
+
+    private var pendingResumePressThreadIDs: [String] {
+        get { UserDefaults.standard.stringArray(forKey: Self.pendingResumePressKey) ?? [] }
+        set { UserDefaults.standard.set(newValue, forKey: Self.pendingResumePressKey) }
+    }
+
+    private func rememberPendingResumePress(threadID: String) {
+        var ids = pendingResumePressThreadIDs
+        if !ids.contains(threadID) {
+            ids.append(threadID)
+            pendingResumePressThreadIDs = ids
+        }
+    }
+
+    private func clearPendingResumePress(threadID: String) {
+        pendingResumePressThreadIDs = pendingResumePressThreadIDs.filter { $0 != threadID }
+    }
+
+    /// Queue often lands before Accessibility is granted or Desktop finishes
+    /// hydrating the paused Resume control. Retry press-only (never re-queue).
+    private func scheduleDeferredResumePress(threadID: String) {
+        rememberPendingResumePress(threadID: threadID)
+        sessionResumeCaption = AppLanguage.text(
+            "Đã xếp hàng tiếp tục — bật Accessibility cho Codex Roster (hoặc bấm Resume trong Codex)",
+            "Continue queued — enable Accessibility for Codex Roster (or press Resume in Codex)"
+        )
+        scheduleSessionResumeCaptionClear()
+        Task { @MainActor in
+            for attempt in 1...30 {
+                guard self.autoResumeSession, !Task.isCancelled else { return }
+                try? await Task.sleep(for: .seconds(1.5))
+                guard CodexResumePolicy.readQueue(threadID: threadID) == .owned else {
+                    self.logSessionResume("deferred Resume stop: queue no longer owned thread=\(threadID)")
+                    self.clearPendingResumePress(threadID: threadID)
+                    return
+                }
+                if !CodexComposerPlay.ensureAccessibility(
+                    log: { self.logSessionResume($0) },
+                    forcePrompt: attempt == 1 || attempt == 10 || attempt == 20
+                ) {
+                    continue
+                }
+                let pressed = await CodexComposerPlay.press(
+                    threadID: threadID,
+                    log: { self.logSessionResume($0) }
+                )
+                self.logSessionResume("deferred Resume attempt=\(attempt) pressed=\(pressed) thread=\(threadID)")
+                if pressed {
+                    self.clearPendingResumePress(threadID: threadID)
+                    self.sessionResumeCaption = AppLanguage.text(
+                        "Đã bấm Resume · tiếp tục cuộc hội thoại",
+                        "Pressed Resume · continuing the conversation"
+                    )
+                    self.scheduleSessionResumeCaptionClear()
+                    return
+                }
+            }
+        }
+    }
+
+    private var isRetryingPendingResumePresses = false
+
+    /// After relaunch or returning from System Settings, finish any owned
+    /// queues that never got a Resume press (common after app re-sign).
+    func retryPendingResumePressesIfPossible() {
+        guard autoResumeSession else { return }
+        let pending = pendingResumePressThreadIDs
+        guard !pending.isEmpty else {
+            if autoResumeSession, !CodexComposerPlay.isTrusted {
+                _ = CodexComposerPlay.ensureAccessibility(
+                    log: { self.logSessionResume($0) },
+                    forcePrompt: false
+                )
+            }
+            return
+        }
+        // Activation can fire repeatedly; overlapping passes could press twice.
+        guard !isRetryingPendingResumePresses else { return }
+        isRetryingPendingResumePresses = true
+        Task { @MainActor in
+            defer { self.isRetryingPendingResumePresses = false }
+            for threadID in pending {
+                guard self.autoResumeSession else { return }
+                guard CodexResumePolicy.readQueue(threadID: threadID) == .owned else {
+                    self.clearPendingResumePress(threadID: threadID)
+                    continue
+                }
+                guard CodexComposerPlay.ensureAccessibility(
+                    log: { self.logSessionResume($0) },
+                    forcePrompt: true
+                ) else { continue }
+                let pressed = await CodexComposerPlay.press(
+                    threadID: threadID,
+                    log: { self.logSessionResume($0) }
+                )
+                self.logSessionResume("pending Resume retry pressed=\(pressed) thread=\(threadID)")
+                if pressed {
+                    self.clearPendingResumePress(threadID: threadID)
+                    self.sessionResumeCaption = AppLanguage.text(
+                        "Đã bấm Resume · tiếp tục cuộc hội thoại",
+                        "Pressed Resume · continuing the conversation"
+                    )
+                    self.scheduleSessionResumeCaptionClear()
+                }
+            }
+        }
     }
 
     /// Workspace fallback when thread id cannot be opened (opens a new thread at cwd).
@@ -2606,6 +2785,13 @@ final class AccountStore: ObservableObject {
                 arguments: ["auto-resume-session", enabled ? "--enable" : "--disable", "--json"]
             )
             self.autoResumeSession = enabled
+            if enabled {
+                _ = CodexComposerPlay.ensureAccessibility(
+                    log: { self.logSessionResume($0) },
+                    forcePrompt: true
+                )
+                self.retryPendingResumePressesIfPossible()
+            }
         }
     }
 
@@ -2717,6 +2903,13 @@ final class AccountStore: ObservableObject {
             logSessionResume("bootstrap: skipped — auto-resume off")
             return
         }
+        // Re-signed builds lose TCC Accessibility — prompt early so the next
+        // switch can press Resume without waiting for a failed attempt.
+        _ = CodexComposerPlay.ensureAccessibility(
+            log: { self.logSessionResume($0) },
+            forcePrompt: !CodexComposerPlay.isTrusted
+        )
+        retryPendingResumePressesIfPossible()
         let defaults = UserDefaults.standard
         let firstRun = defaults.object(forKey: pendingQuotaRecoveryResumeKey) == nil
         guard let active = accounts.first(where: { $0.isActive && !isArchived($0) }) else {
@@ -5412,151 +5605,45 @@ func accountSortIsOrderedByWeeklyQuota(_ left: SavedAccount, _ right: SavedAccou
     left.switchQuotaScore > right.switchQuotaScore
 }
 
-/// Shared menu-bar popover roster sizing: 1 column in compact mode, 2 columns when expanded.
+/// Menu-bar popover sizing. Only the list needs arithmetic: everything around it
+/// sizes itself and the popover follows the SwiftUI content.
 enum MenuBarRosterLayout {
     static let compactWidth: CGFloat = 480
-    static let expandedWidth: CGFloat = 780
-    static let collapsedRosterHeight: CGFloat = 342
-    static let nextActionCaptionHeight: CGFloat = 24
-    static let deckHorizontalInset: CGFloat = 12
-    static let deckTopInset: CGFloat = 10
-    static let deckBottomInset: CGFloat = 8
-    static let switchboardHeaderHeight: CGFloat = 56
-    static let switchboardTopInset: CGFloat = 2
-    static let switchboardBottomInset: CGFloat = 2
-    static let switchboardContentSpacing: CGFloat = 6
-    static let switchboardHorizontalInset: CGFloat = 0
-    static let deckSectionSpacing: CGFloat = 8
-    static let rowHeight: CGFloat = 64
-    static let sectionHeaderHeight: CGFloat = 18
-    static let sectionHeaderTopGap: CGFloat = 4
-    static let rowSpacing: CGFloat = 6
-    static let gridVerticalPadding: CGFloat = 4
-    static let columnSpacing: CGFloat = 10
+    static let expandedWidth: CGFloat = 640
+    static let rowHeight: CGFloat = 32
+    static let rowDetailHeight: CGFloat = 46
+    static let sectionHeaderHeight: CGFloat = 28
+    static let collapsedListHeight: CGFloat = 396
+    /// Everything around the list at its tallest: two-line headline, notice, open active row, search.
+    static let chromeHeight: CGFloat = 340
     static let rosterExpandedKey = "codex_roster_menubar_roster_expanded"
-
-    /// Header + active quota card + automation/telemetry card + footer chrome.
-    static let fixedChromeHeight: CGFloat = 246
-    static let quotaRunwayExtraHeight: CGFloat = 28
 
     static func popoverWidth(expanded: Bool) -> CGFloat {
         expanded ? expandedWidth : compactWidth
     }
 
-    static var availableRosterHeight: CGFloat {
-        let screen = NSScreen.main ?? NSScreen.screens.first
-        let visibleHeight = screen?.visibleFrame.height ?? 820
-        let maxPopover = max(420, visibleHeight - 48)
-        let chrome = fixedChromeHeight + deckTopInset + deckBottomInset + deckSectionSpacing * 3
-            + switchboardHeaderHeight + switchboardTopInset + switchboardBottomInset
-            + switchboardContentSpacing + nextActionCaptionHeight
-        return max(rowHeight + gridVerticalPadding, maxPopover - chrome)
+    static var availableListHeight: CGFloat {
+        let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.height ?? 820
+        return max(rowHeight * 4, visible - 48 - chromeHeight)
     }
 
-    /// Plan-band section sizes in switchboard display order (non-empty only).
-    static func planSectionAccountCounts(from accounts: [SavedAccount]) -> [Int] {
-        let groupOrder = ["pro", "plus", "business", "team", "enterprise", "edu", "other", "free"]
-        let grouped = Dictionary(grouping: accounts, by: \.planGroupKey)
-        return groupOrder.compactMap { key in
-            guard let list = grouped[key], !list.isEmpty else { return nil }
-            return list.count
-        }
-    }
-
-    /// Contiguous slices: read down a column, then continue in the next one.
-    static func columnRanges(accountCount: Int, columns: Int) -> [Range<Int>] {
-        let count = max(0, accountCount)
-        let cols = max(1, columns)
-        let rows = max(1, (count + cols - 1) / cols)
-        return (0..<cols).map { column in
-            let start = min(count, column * rows)
-            return start..<min(count, start + rows)
-        }
-    }
-
-    /// Section fragments in each column, including continued groups.
-    static func columnSectionCounts(sectionCounts: [Int], columns: Int) -> [[Int]] {
+    static func contentHeight(sectionCounts: [Int], hasOpenRow: Bool = false) -> CGFloat {
         let counts = sectionCounts.filter { $0 > 0 }
-        return columnRanges(accountCount: counts.reduce(0, +), columns: columns).map { range in
-            var offset = 0
-            return counts.compactMap { count in
-                defer { offset += count }
-                let overlap = min(range.upperBound, offset + count) - max(range.lowerBound, offset)
-                return overlap > 0 ? overlap : nil
-            }
-        }
+        return CGFloat(counts.count) * sectionHeaderHeight
+            + CGFloat(counts.reduce(0, +)) * rowHeight
+            + (hasOpenRow ? rowDetailHeight : 0)
     }
 
-    static func columnCount(expanded: Bool) -> Int {
-        expanded ? 2 : 1
-    }
-
-    static func needsRosterScroll(
+    static func listHeight(
         sectionCounts: [Int],
+        hasOpenRow: Bool = false,
         expanded: Bool,
-        maximumHeight: CGFloat = availableRosterHeight
-    ) -> Bool {
-        guard expanded else { return true }
-        return rosterGridHeight(sectionCounts: sectionCounts, expanded: true, maximumHeight: .greatestFiniteMagnitude) > maximumHeight
-    }
-
-    static func rosterGridHeight(
-        sectionCounts: [Int],
-        expanded: Bool,
-        maximumHeight: CGFloat = availableRosterHeight
+        availableHeight: CGFloat = availableListHeight
     ) -> CGFloat {
-        guard expanded else {
-            let total = sectionCounts.reduce(0) { $0 + max(0, $1) }
-            if total == 0 {
-                return rowHeight + gridVerticalPadding + 20
-            }
-            let full = rosterGridHeight(sectionCounts: sectionCounts, expanded: true, columnsOverride: 1, maximumHeight: .greatestFiniteMagnitude)
-            return min(full, collapsedRosterHeight)
-        }
-        return rosterGridHeight(
-            sectionCounts: sectionCounts,
-            expanded: true,
-            columnsOverride: columnCount(expanded: true),
-            maximumHeight: maximumHeight
+        min(
+            contentHeight(sectionCounts: sectionCounts, hasOpenRow: hasOpenRow),
+            expanded ? availableHeight : min(collapsedListHeight, availableHeight)
         )
-    }
-
-    private static func rosterGridHeight(
-        sectionCounts: [Int],
-        expanded: Bool,
-        columnsOverride: Int,
-        maximumHeight: CGFloat
-    ) -> CGFloat {
-        _ = expanded
-        let showHeaders = sectionCounts.filter { $0 > 0 }.count > 1
-        let heights = columnSectionCounts(sectionCounts: sectionCounts, columns: columnsOverride).map { counts in
-            let headers = showHeaders ? counts.count : 0
-            let rows = counts.reduce(0, +)
-            return CGFloat(headers) * sectionHeaderHeight
-                + CGFloat(max(0, headers - 1)) * sectionHeaderTopGap
-                + CGFloat(rows) * rowHeight
-                + CGFloat(max(0, headers + rows - 1)) * rowSpacing
-                + gridVerticalPadding
-        }
-        let contentHeight = max(rowHeight + gridVerticalPadding, heights.max() ?? 0)
-        return min(contentHeight, max(0, maximumHeight))
-    }
-
-    static func deckHeight(
-        sectionCounts: [Int],
-        expanded: Bool,
-        hasNextActionCaption: Bool = false,
-        hasQuotaRunway: Bool = false
-    ) -> CGFloat {
-        let grid = rosterGridHeight(sectionCounts: sectionCounts, expanded: expanded)
-        let caption = hasNextActionCaption ? (nextActionCaptionHeight + deckSectionSpacing) : 0
-        let runway = hasQuotaRunway ? quotaRunwayExtraHeight : 0
-        return fixedChromeHeight
-            + runway
-            + deckTopInset + deckBottomInset + deckSectionSpacing * 2
-            + switchboardHeaderHeight + switchboardTopInset + switchboardBottomInset + switchboardContentSpacing
-            + caption
-            + grid
     }
 }
 

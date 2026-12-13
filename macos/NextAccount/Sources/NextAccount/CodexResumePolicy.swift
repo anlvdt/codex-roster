@@ -94,12 +94,28 @@ enum CodexResumePolicy {
     static func classifyPayloadTexts(_ texts: [String], threadID: String) -> QueueState {
         guard !texts.isEmpty else { return .empty }
         let mark = marker(threadID)
-        guard texts.allSatisfy({ $0.contains(mark) }) else { return .blocked }
-        return .owned
+        // Prefer the explicit per-thread marker. Legacy queues (pre-marker) only
+        // stored the shared continuation sentence — still treat those as ours
+        // when every payload is exactly that sentence (no foreign drafts).
+        if texts.allSatisfy({ $0.contains(mark) }) { return .owned }
+        if texts.allSatisfy(isLegacyRosterContinuation) { return .owned }
+        return .blocked
+    }
+
+    /// Exact legacy continue text (with or without trailing whitespace/newlines).
+    static func isLegacyRosterContinuation(_ text: String) -> Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines) == continuation
     }
 
     static func isResumeLabel(_ label: String) -> Bool {
-        ["resume", "tiếp tục"].contains(label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        let normalized = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return [
+            "resume",
+            "tiếp tục",
+            "run now",
+            "chạy ngay",
+            "play",
+        ].contains(normalized)
     }
 
     private static func encodeJSON(_ value: Any) -> String? {

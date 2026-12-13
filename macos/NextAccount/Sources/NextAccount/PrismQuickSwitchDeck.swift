@@ -3,7 +3,6 @@ import SwiftUI
 /// Displayed account slice for the menu-bar popover switchboard.
 struct MenuBarDisplayedRoster {
     let accounts: [SavedAccount]
-    let sectionCounts: [Int]
 
     init(accounts: [SavedAccount], filter: RosterListFilter, searchQuery: String = "") {
         let base = accounts.filter { filter.matches($0) }
@@ -19,7 +18,6 @@ struct MenuBarDisplayedRoster {
                     || (account.customLabel?.lowercased().contains(trimmed) ?? false)
             }
         }
-        sectionCounts = MenuBarRosterLayout.planSectionAccountCounts(from: self.accounts)
     }
 }
 
@@ -38,8 +36,7 @@ enum RosterUpdateMenuAction: Equatable {
     }
 }
 
-/// Native macOS Menu Bar Popover Deck for Codex Roster.
-/// Adaptive Light/Dark surface: compact 1-column (480pt) or expanded 2-column (780pt).
+/// Menu-bar popover: how long the active account lasts, then everyone else on the same clock.
 struct PrismQuickSwitchDeck: View {
     @Binding var rosterFilter: RosterListFilter
     @EnvironmentObject private var store: AccountStore
@@ -51,7 +48,7 @@ struct PrismQuickSwitchDeck: View {
     @AppStorage("codex_roster_menubar_pinned_live") private var isPinnedLive = false
     @AppStorage(MenuBarRosterLayout.rosterExpandedKey) private var isRosterExpanded = false
     @State private var pendingUpdateInstall: GitHubUpdater.Update?
-    @State private var justSwitchedID: UUID? = nil
+    @State private var openRowID: UUID?
     @State private var isSearchVisible = false
     @State private var searchQuery = ""
     @FocusState private var isSearchFocused: Bool
@@ -65,170 +62,67 @@ struct PrismQuickSwitchDeck: View {
     var openEditAccount: (SavedAccount) -> Void = { _ in }
     var openAbout: () -> Void = {}
 
-    private var quotaRunway: QuotaRunway? {
-        guard let forecast = store.quotaForecast?.fiveHour,
-              forecast.confidence != "low",
-              let timeToEmpty = forecast.timeToEmptyMinutes,
-              let resetAt = activeAccount?.usage?.fiveHour?.resetAt.value
-        else { return nil }
-        let minutesUntilReset = resetAt.timeIntervalSinceNow / 60
-        guard minutesUntilReset > 0 else { return nil }
-        return QuotaRunway(
-            minutesToEmpty: timeToEmpty,
-            minutesUntilReset: minutesUntilReset,
-            confidence: forecast.confidence
-        )
-    }
-
-    private var quotaForecastLine: String? {
-        guard let forecast = store.quotaForecast else { return nil }
-        let vietnamese = language.language == .vietnamese
-        let five = forecast.fiveHour.flatMap {
-            $0.confidence == "low" ? nil : $0.summary(vietnamese: vietnamese)
-        }
-        let week = forecast.weekly.flatMap {
-            $0.confidence == "low" ? nil : $0.summary(vietnamese: vietnamese)
-        }
-        return five ?? week
-    }
-
     private var activeAccount: SavedAccount? {
         store.accounts.first { $0.isActive && !$0.archived }
     }
 
-    private var activeSearchQuery: String {
-        isSearchVisible ? searchQuery : ""
+    private var isSearching: Bool {
+        isSearchVisible && !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private var filteredAccounts: [SavedAccount] {
+    private var archivedCount: Int { store.accounts.filter(\.archived).count }
+
+    private var names: [UUID: String] { RosterNames.resolve(store.accounts.filter { !$0.archived }) }
+
+    private func name(_ account: SavedAccount) -> String { names[account.id] ?? account.displayName }
+
+    private func sections(now: Date) -> [RosterTimelineSection] {
         let matching = MenuBarDisplayedRoster(
-            accounts: store.accounts,
-            filter: rosterFilter,
-            searchQuery: activeSearchQuery
+            accounts: store.accounts, filter: rosterFilter, searchQuery: isSearchVisible ? searchQuery : ""
         ).accounts
-        return store.sortedAccounts(matching)
-    }
-
-    private var rosterSectionCounts: [Int] {
-        MenuBarDisplayedRoster(
-            accounts: store.accounts,
-            filter: rosterFilter,
-            searchQuery: activeSearchQuery
-        ).sectionCounts
-    }
-
-    private var rosterColumnCount: Int {
-        MenuBarRosterLayout.columnCount(expanded: isRosterExpanded)
-    }
-
-    private var rosterGridHeight: CGFloat {
-        MenuBarRosterLayout.rosterGridHeight(
-            sectionCounts: rosterSectionCounts,
-            expanded: isRosterExpanded
+        return RosterTimelineSection.sections(
+            from: store.sortedAccounts(matching), includeActive: isSearching, now: now
         )
     }
 
-    private var rosterNeedsScroll: Bool {
-        MenuBarRosterLayout.needsRosterScroll(
-            sectionCounts: rosterSectionCounts,
-            expanded: isRosterExpanded
-        )
+    /// Suggestion only: auto-switch re-checks live quota and ranks on its own.
+    private var suggestedAccount: SavedAccount? {
+        let ready = store.sortedAccounts(store.accounts.filter { $0.triage == .ready && !$0.isActive })
+        return ready.first { !$0.showsFreePlanChip } ?? ready.first
     }
 
-    private var orderedRosterAccounts: [SavedAccount] {
-        let grouped = Dictionary(grouping: filteredAccounts, by: \.planGroupKey)
-        return ["pro", "plus", "business", "team", "enterprise", "edu", "other", "free"].flatMap {
-            store.sortedAccounts(grouped[$0] ?? [])
+    private func shortcuts(_ sections: [RosterTimelineSection]) -> [UUID: Int] {
+        let switchable = sections.flatMap(\.accounts).filter {
+            !$0.archived && !$0.isActive && ($0.isUsableForSwitch || $0.restingHasBankedReset)
+                && !$0.requiresLogin && !$0.usageErrorBlocksActivation
         }
+        return Dictionary(uniqueKeysWithValues: switchable.prefix(9).enumerated().map { ($1.id, $0 + 1) })
     }
 
-    private var switchableShortcutMap: [UUID: Int] {
-        var map: [UUID: Int] = [:]
-        var nextShortcut = 1
-        for account in orderedRosterAccounts {
-            let canSwitch = account.isUsableForSwitch || account.restingHasBankedReset
-            if !account.archived && !account.isActive && canSwitch && !account.requiresLogin && !account.usageErrorBlocksActivation {
-                if nextShortcut <= 9 {
-                    map[account.id] = nextShortcut
-                    nextShortcut += 1
-                }
-            }
-        }
-        return map
-    }
-
-    private var readyCandidates: [SavedAccount] {
-        store.sortedAccounts(store.accounts.filter { $0.triage == .ready })
-    }
-
-    private var nextActionCaption: String? {
-        if let resume = store.sessionResumeCaption {
-            return resume
-        }
-        return NextAction.resolve(in: store).compactCaption(language: language)
-    }
-
-    private var hasNextActionCaption: Bool { nextActionCaption != nil }
-
-    private var deckWidth: CGFloat {
-        MenuBarRosterLayout.popoverWidth(expanded: isRosterExpanded)
-    }
-
-    private var deckHeight: CGFloat {
-        let searchExtra: CGFloat = isSearchVisible ? 34 : 0
-        return MenuBarRosterLayout.deckHeight(
-            sectionCounts: rosterSectionCounts,
-            expanded: isRosterExpanded,
-            hasNextActionCaption: hasNextActionCaption,
-            hasQuotaRunway: quotaRunway != nil
-        ) + searchExtra
+    private func animate(_ change: () -> Void) {
+        if reduceMotion { change() } else { withAnimation(.easeOut(duration: 0.16), change) }
     }
 
     private func toggleSearch() {
-        let show = !isSearchVisible
-        let update = {
-            isSearchVisible = show
-            if !show {
-                searchQuery = ""
-                isSearchFocused = false
-            }
-        }
-        if reduceMotion {
-            update()
+        isSearchVisible.toggle()
+        if isSearchVisible {
+            DispatchQueue.main.async { isSearchFocused = true }
         } else {
-            withAnimation(PrismTheme.snapSpring, update)
-        }
-        if show {
-            DispatchQueue.main.async {
-                isSearchFocused = true
-            }
+            searchQuery = ""
+            isSearchFocused = false
         }
     }
 
     var body: some View {
-        VStack(spacing: MenuBarRosterLayout.deckSectionSpacing) {
-            activeAccountCard
-            automationAndTelemetryStrip
-
-            if let caption = nextActionCaption {
-                nextActionCaptionRow(caption)
-                    .layoutPriority(1)
-            }
-
-            lowerSwitchboardDeck
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-
-            footerBar
-                .layoutPriority(1)
+        // Lanes are drawn against the clock, so they have to move with it.
+        TimelineView(.periodic(from: .now, by: 30)) { timeline in
+            content(now: timeline.date)
         }
-        .padding(.horizontal, MenuBarRosterLayout.deckHorizontalInset)
-        .padding(.top, MenuBarRosterLayout.deckTopInset)
-        .padding(.bottom, MenuBarRosterLayout.deckBottomInset)
-        .frame(width: deckWidth, height: deckHeight, alignment: .top)
-        .animation(reduceMotion ? nil : PrismTheme.snapSpring, value: isRosterExpanded)
-        .animation(reduceMotion ? nil : PrismTheme.snapSpring, value: isSearchVisible)
-        .animation(reduceMotion ? nil : PrismTheme.snapSpring, value: filteredAccounts.count)
-        .animation(reduceMotion ? nil : PrismTheme.snapSpring, value: hasNextActionCaption)
+        .frame(width: MenuBarRosterLayout.popoverWidth(expanded: isRosterExpanded))
+        .fixedSize(horizontal: false, vertical: true)
+        .background(TimelinePalette.background)
+        .tint(TimelinePalette.quota)
+        .background(hiddenShortcuts)
         .confirmationDialog(
             language.text("Cài bản cập nhật?", "Install update?"),
             isPresented: Binding(
@@ -255,905 +149,550 @@ struct PrismQuickSwitchDeck: View {
         }
     }
 
-    // MARK: - 1. Active Account Header & Quota Card
-    private var activeAccountCard: some View {
-        let activePercent = activeAccount?.usage?.fiveHour?.displayRemainingPercent
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 9) {
-                Text(String((activeAccount?.displayName ?? "C").prefix(1)).uppercased())
-                    .font(.system(size: 13.5, weight: .bold, design: .rounded))
-                    .foregroundStyle(PrismTheme.quotaTextTint(percent: activePercent))
-                    .frame(width: 32, height: 32)
-                    .background(Circle().fill(PrismTheme.quotaTint(percent: activePercent).opacity(0.16)))
-
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 5) {
-                        Text(activeAccount?.displayName ?? language.text("Chưa chọn phiên", "No session"))
-                            .font(.system(size: 14.5, weight: .semibold))
-                            .foregroundStyle(PrismTheme.popoverTextPrimary)
-                            .lineLimit(1)
-                            .layoutPriority(1)
-                        if hasIdentityChips {
-                            identityChipsRow
-                        }
-                    }
-
-                    HStack(spacing: 4) {
-                        Text(activeAccount?.email ?? "—")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        if let email = activeAccount?.email, !email.isEmpty {
-                            CopyEmailButton(email: email, iconSize: 10.5)
-                        }
-                    }
+    private func content(now: Date) -> some View {
+        let emptyAt = QuotaTimeline.emptyDate(active: activeAccount, forecast: store.quotaForecast, now: now)
+        let outlook = QuotaOutlook.resolve(accounts: store.accounts, names: names, emptyAt: emptyAt, now: now)
+        let sections = sections(now: now)
+        return VStack(alignment: .leading, spacing: 0) {
+            header(outlook)
+                .padding(.horizontal, 16)
+            if let notice {
+                noticeRow(notice)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+            }
+            if activeAccount != nil {
+                VStack(spacing: 2) {
+                    axisRow(now: now)
+                    activeRow(now: now, emptyAt: emptyAt, handover: outlook.handover)
                 }
-
-                Spacer(minLength: 4)
-                headerActionsRow
+                .padding(.top, 12)
             }
-
-            PrismDualChamberGauge(
-                fiveHour: activeAccount?.usage?.fiveHour,
-                weekly: activeAccount?.usage?.weekly,
-                showLabels: true,
-                compact: true,
-                primaryLabel: activeAccount?.usage?.primaryWindowLabel,
-                showsWeekly: activeAccount?.usage?.showsWeeklyWindow ?? true
-            )
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            HStack(spacing: 8) {
-                QuotaFreshnessLabel(fetchedAt: activeAccount?.usage?.fetchedAt?.value)
-                Spacer(minLength: 4)
-                if let line = quotaForecastLine {
-                    Text(line)
-                        .font(PrismTheme.fontCaption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                } else if let outlook = store.resetOutlook {
-                    resetOutlookBadge(outlook)
-                }
-            }
-
-            if let runway = quotaRunway {
-                QuotaRunwayBar(runway: runway)
-            }
+            if isSearchVisible { searchField.padding(.horizontal, 16).padding(.top, 8) }
+            list(sections, now: now, handover: outlook.handover)
+            footer
+                .padding(.top, 8)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(PrismTheme.popoverCardBackground)
-                .shadow(color: PrismTheme.popoverCardShadow, radius: 4, y: 1.5)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(PrismTheme.popoverHairline, lineWidth: 0.7)
+        .padding(.top, 12)
+        .padding(.bottom, 8)
+    }
+
+    // MARK: - Headline
+
+    private func header(_ outlook: QuotaOutlook) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 4) {
+                Text(headline(outlook))
+                    .font(.system(size: 20, weight: .semibold))
+                    .tracking(-0.2)
+                    .foregroundStyle(TimelinePalette.ink)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityAddTraits(.isHeader)
+                TimelineIconButton(
+                    systemName: "arrow.clockwise",
+                    help: language.text("Làm mới tất cả quota", "Refresh all quotas"),
+                    busy: store.isBusyForActions,
+                    action: refreshEverything
                 )
-        )
-    }
-
-    private var hasIdentityChips: Bool {
-        let hasPlan = !(activeAccount?.planLabel ?? "").isEmpty
-        let hasWorkspace = activeAccount?.displayWorkspaceBadge != nil
-        let hasBanked = (activeAccount?.bankedResetCount ?? 0) > 0
-        let hasLuna = activeAccount?.hasLunaReserve == true
-        return hasPlan || hasWorkspace || hasBanked || hasLuna
-    }
-
-    private var identityChipsRow: some View {
-        HStack(spacing: 5) {
-            if let plan = activeAccount?.planLabel, !plan.isEmpty {
-                Text(plan.uppercased())
-                    .font(PrismTheme.fontChip)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(PrismTheme.chipFill(PrismTheme.accent, opacity: 0.16)))
-                    .foregroundStyle(PrismTheme.accent)
-                    .fixedSize()
-            }
-
-            if let workspace = activeAccount?.displayWorkspaceBadge {
-                HStack(spacing: 2.5) {
-                    Image(systemName: "building.2")
-                        .font(PrismTheme.fontChipIcon)
-                    Text(workspace)
-                        .font(PrismTheme.fontChip)
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 5)
-                .padding(.vertical, 2)
-                .background(Capsule().fill(PrismTheme.chipFill(PrismTheme.statusOK, opacity: 0.15)))
-                .foregroundStyle(PrismTheme.statusOK)
-                .fixedSize()
-            }
-
-            if let banked = activeAccount?.bankedResetCount, banked > 0 {
-                PrismBankedResetCountBadge(
-                    count: banked,
-                    style: .identity,
-                    helpText: language.text(
-                        "\(banked) lượt reset dự phòng (banked reset) có sẵn trong Codex",
-                        "\(banked) banked rate-limit resets available in Codex"
-                    )
+                .disabled(store.isBusyForActions || store.accounts.isEmpty)
+                TimelineIconButton(
+                    systemName: "plus",
+                    help: language.text("Thêm tài khoản (⌘⇧N)", "Add accounts (⌘⇧N)"),
+                    action: openAddAccountFlow
                 )
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                moreActionsMenu
             }
-
-            if let active = activeAccount, active.hasLunaReserve {
-                let isLunaActive = store.isLunaReserveActive(for: active)
-                HStack(spacing: 2.5) {
-                    Image(systemName: isLunaActive ? "moon.stars.fill" : "moon.fill")
-                        .font(PrismTheme.fontChipIcon)
-                    Text(isLunaActive
-                        ? language.text("Luna bật", "Luna on")
-                        : "Luna")
-                        .font(PrismTheme.fontChip)
-                }
-                .padding(.horizontal, 5)
-                .padding(.vertical, 2)
-                .background(Capsule().fill(PrismTheme.chipFill(PrismTheme.autoSwitch)))
-                .foregroundStyle(PrismTheme.autoSwitch)
-                .fixedSize()
+            HStack(spacing: 10) {
+                statusLine(outlook)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                headerAction(outlook)
             }
+            .frame(minHeight: 28)
         }
-        .fixedSize(horizontal: true, vertical: false)
     }
 
-    private var headerActionsRow: some View {
-        HStack(spacing: 5) {
-            if let active = activeAccount, active.hasLunaReserve && !store.isLunaReserveActive(for: active) {
-                toolbarIconButton(
-                    systemName: "moon.stars.fill",
-                    active: false,
-                    help: language.text("Bật Luna Reserve (gpt-5.6-luna)", "Enable Luna Reserve (gpt-5.6-luna)")
-                ) {
-                    store.enableLunaReserve(active)
-                }
-            }
-
-            toolbarIconButton(
-                systemName: "plus",
-                active: false,
-                help: language.text("Thêm tài khoản (⌘⇧N)", "Add accounts (⌘⇧N)"),
-                tint: PrismTheme.accent
-            ) {
-                openAddAccountFlow()
-            }
-            .keyboardShortcut("n", modifiers: [.command, .shift])
-
-            toolbarIconButton(
-                systemName: "arrow.clockwise",
-                active: false,
-                help: language.text(
-                    "Làm mới tất cả quota tài khoản (chỉ access token)",
-                    "Refresh all account quotas (access token only)"
-                ),
-                busy: store.isBusyForActions,
-                disabled: store.isBusyForActions || store.accounts.isEmpty
-            ) {
-                store.refreshUsage(scope: .allSaved)
-                store.refreshTokenUsage(silently: true)
-                store.refreshQuotaHistory(silently: true)
-                store.refreshResetOutlook(silently: true)
-                store.refreshResetTimeline(silently: true)
-                store.refreshResetJuice(silently: true)
-                store.refreshOpenAIStatus(silently: true)
-            }
-
-            moreActionsMenu
+    private func headline(_ outlook: QuotaOutlook) -> String {
+        switch outlook {
+        case .noSession:
+            return store.accounts.isEmpty
+                ? language.text("Thêm tài khoản đầu tiên", "Add your first account")
+                : language.text("Chưa chọn tài khoản nào", "No account in use")
+        case .needsLogin(let name):
+            return language.text("\(name) cần đăng nhập lại", "\(name) needs to sign in again")
+        case .needsRecovery(let name):
+            return language.text("\(name) cần phục hồi dữ liệu", "\(name) needs recovery")
+        case .lastsUntil(let name, let date):
+            let time = TimelineCopy.clock(date.roundedToFiveMinutes, language.language)
+            return language.text("\(name) dùng được đến khoảng \(time)", "\(name) lasts until about \(time)")
+        case .percentLeft(let name, let percent):
+            return language.text("\(name) còn \(percent)% quota", "\(name) has \(percent)% left")
+        case .onCredits(let name):
+            return language.text("\(name) đang dùng tín dụng", "\(name) is running on credits")
+        case .noData(let name):
+            return language.text("\(name) chưa có dữ liệu quota", "No quota data for \(name) yet")
+        case .depleted(let name):
+            return language.text("\(name) đã hết quota", "\(name) is out of quota")
+        case .allOut(let until?, _):
+            let time = TimelineCopy.clock(until, language.language)
+            return language.text("Hết quota đến \(time)", "Out of quota until \(time)")
+        case .allOut:
+            return language.text("Mọi tài khoản đã hết quota", "Every account is out of quota")
         }
+    }
+
+    @ViewBuilder
+    private func statusLine(_ outlook: QuotaOutlook) -> some View {
+        Group {
+            if store.isSwitching {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text(store.switchPhaseMessage ?? language.text("Đang chuyển tài khoản…", "Switching account…"))
+                }
+            } else if let toast = store.toast {
+                Label(
+                    toast.text,
+                    systemImage: toast.kind == .success ? "checkmark" : "exclamationmark.triangle.fill"
+                )
+                .foregroundStyle(toast.kind == .success ? TimelinePalette.ink : TimelinePalette.low)
+            } else {
+                Text(autoSwitchProgress ?? followUp(outlook))
+            }
+        }
+        .font(.system(size: 13))
+        .foregroundStyle(TimelinePalette.secondary)
+        .lineLimit(2)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func followUp(_ outlook: QuotaOutlook) -> String {
+        if case .allOut(_, let first) = outlook {
+            return first.map { language.text("\($0) có lại sớm nhất.", "\($0) comes back first.") }
+                ?? language.text("Làm mới để kiểm tra lại.", "Refresh to check again.")
+        }
+        guard !store.accounts.isEmpty else {
+            return language.text("Theo dõi quota và chuyển phiên từ thanh menu.", "Track quota and switch sessions from the menu bar.")
+        }
+        guard let next = suggestedAccount.map(name) else {
+            return language.text("Chưa có tài khoản nào khác sẵn sàng.", "No other account is ready.")
+        }
+        return store.autoSwitchWhenExhausted
+            ? language.text("Tự chuyển khi hết. Gợi ý tiếp theo: \(next).", "Switches when it runs out. Suggested next: \(next).")
+            : language.text("Gợi ý tiếp theo: \(next).", "Suggested next: \(next).")
+    }
+
+    /// Auto-switch states that need a word right now; steady states stay silent.
+    private var autoSwitchProgress: String? {
+        guard store.autoSwitchWhenExhausted else { return nil }
+        switch store.autoSwitchState {
+        case .some(.bankedResetAvailable(let account, let count, _)):
+            return language.text("\(account) còn \(count) lượt reset dự phòng.", "\(account) has \(count) banked resets.")
+        case .some(.switched(let name)):
+            return language.text("Đã chuyển sang \(name).", "Switched to \(name).")
+        case .some(.switchingAccount), .some(.closingDesktop), .some(.relaunchingDesktop):
+            return language.text("Đang chuyển…", "Switching…")
+        case .some(.waitingForProcesses):
+            return language.text("Hãy thoát ChatGPT để chuyển tài khoản.", "Quit ChatGPT to finish switching.")
+        case .some(.generationInProgress):
+            return language.text("Chờ phiên đang chạy xong…", "Waiting for the running session…")
+        case .some(.waitingForLogin):
+            return language.text("Tạm dừng tự chuyển khi đang đăng nhập.", "Auto-switch is paused while signing in.")
+        case .some(.desktopRelaunchFailed), .some(.checkFailed):
+            return language.text("Tự chuyển bị lỗi. Làm mới để thử lại.", "Auto-switch failed. Refresh to retry.")
+        case .some(.allAccountsExhausted), .none:
+            return nil
+        }
+    }
+
+    @ViewBuilder
+    private func headerAction(_ outlook: QuotaOutlook) -> some View {
+        switch outlook {
+        case .needsLogin:
+            if let id = activeAccount?.id {
+                primaryButton(language.text("Đăng nhập lại", "Sign in again")) { openReloginFlow(id) }
+            }
+        case .noSession where store.accounts.isEmpty:
+            primaryButton(language.text("Thêm tài khoản", "Add accounts"), action: openAddAccountFlow)
+        default:
+            if let target = suggestedAccount {
+                primaryButton(language.text("Chuyển ngay", "Switch now")) { activate(target.id) }
+                    .help(language.text("Chuyển sang \(name(target))", "Switch to \(name(target))"))
+                    .accessibilityLabel(language.text("Chuyển ngay sang \(name(target))", "Switch now to \(name(target))"))
+                    .disabled(store.isBusyForActions || store.isWorking)
+            }
+        }
+    }
+
+    private func primaryButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button {
+            PrismTheme.triggerHaptic()
+            action()
+        } label: {
+            Text(title)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(TimelinePalette.onQuota)
+                .padding(.horizontal, 12)
+                .frame(height: 28)
+                .background(RoundedRectangle(cornerRadius: 6).fill(TimelinePalette.quota))
+        }
+        .buttonStyle(TactilePillButtonStyle())
         .fixedSize()
     }
 
+    private func activate(_ id: UUID) {
+        guard let target = accountForContextMenuAction(in: store.accounts, capturedID: id) else { return }
+        openRowID = nil
+        store.activate(target, force: true)
+    }
+
+    private func refreshEverything() {
+        store.refreshUsage(scope: .allSaved)
+        store.refreshTokenUsage(silently: true)
+        store.refreshQuotaHistory(silently: true)
+        store.refreshResetOutlook(silently: true)
+        store.refreshResetTimeline(silently: true)
+        store.refreshResetJuice(silently: true)
+        store.refreshOpenAIStatus(silently: true)
+    }
+
+    // MARK: - Notice
+
+    /// Only what the headline and the sections do not already say.
+    private var notice: String? {
+        if store.openAIStatus?.isOperational == false {
+            return language.text("OpenAI đang có sự cố.", "OpenAI is having an incident.")
+        }
+        if let resume = store.sessionResumeCaption { return resume }
+        switch NextAction.resolve(in: store) {
+        case let action where action.isBankedResetAdvice: return action.compactCaption(language: language)
+        default: return nil
+        }
+    }
+
+    private func noticeRow(_ text: String) -> some View {
+        Label(text, systemImage: "info.circle")
+            .font(.system(size: 12))
+            .foregroundStyle(TimelinePalette.ink)
+            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    // MARK: - Lanes
+
+    private func axisRow(now: Date) -> some View {
+        TimelineColumns {
+            freshness(now: now)
+        } lane: {
+            TimelineAxis(now: now, language: language.language)
+        } week: {
+            Text(language.text("Tuần", "Week"))
+        }
+        .font(.system(size: 11))
+        .foregroundStyle(TimelinePalette.secondary)
+        .padding(.horizontal, 16)
+    }
+
+    private func freshness(now: Date) -> some View {
+        let fetched = activeAccount?.usage?.fetchedAt?.value
+        let minutes = fetched.map { Int(max(0, now.timeIntervalSince($0)) / 60) }
+        let text = minutes.map {
+            $0 < 1 ? language.text("Vừa cập nhật", "Updated just now")
+                : language.text("Cập nhật \($0) phút trước", "Updated \($0)m ago")
+        }
+        return Text(text ?? "")
+            .foregroundStyle((minutes ?? 0) > 10 ? TimelinePalette.low : TimelinePalette.secondary)
+            .lineLimit(1)
+    }
+
+    @ViewBuilder
+    private func activeRow(now: Date, emptyAt: Date?, handover: Date?) -> some View {
+        if let account = activeAccount {
+            RosterTimelineRow(
+                account: account, name: name(account), now: now, emptyAt: emptyAt, handover: handover, isProminent: true,
+                shortcutIndex: nil, isOpen: openRowID == account.id,
+                toggle: { toggleRow(account.id) },
+                openEditAccount: openEditAccount, openReloginFlow: openReloginFlow
+            )
+        }
+    }
+
+    private func toggleRow(_ id: UUID) {
+        animate { openRowID = openRowID == id ? nil : id }
+    }
+
+    @ViewBuilder
+    private func list(_ sections: [RosterTimelineSection], now: Date, handover: Date?) -> some View {
+        if store.accounts.isEmpty, store.hasLoadedAccounts {
+            // The headline already invites the first account.
+            Color.clear.frame(height: 8)
+        } else if sections.isEmpty {
+            emptyList
+                .padding(.horizontal, 16)
+                .padding(.vertical, 16)
+        } else {
+            let shortcuts = shortcuts(sections)
+            let names = names
+            let rowIsOpen = sections.contains { $0.accounts.contains { $0.id == openRowID } }
+            let height = MenuBarRosterLayout.listHeight(
+                sectionCounts: sections.map(\.accounts.count), hasOpenRow: rowIsOpen, expanded: isRosterExpanded
+            )
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(sections) { section in
+                        Text(title(of: section.kind))
+                            .font(.system(size: 12))
+                            .foregroundStyle(TimelinePalette.secondary)
+                            .padding(.bottom, 3)
+                            .frame(height: MenuBarRosterLayout.sectionHeaderHeight, alignment: .bottomLeading)
+                            .padding(.horizontal, 16)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .overlay {
+                                // Stop the line after the last section that still draws lanes.
+                                if section.hasLanes(now: now) { HandoverLine(handover: handover, now: now) }
+                            }
+                            .accessibilityAddTraits(.isHeader)
+                        ForEach(section.accounts) { account in
+                            RosterTimelineRow(
+                                account: account, name: names[account.id] ?? account.displayName, now: now, emptyAt: nil, handover: handover, isProminent: false,
+                                shortcutIndex: isSearchVisible ? nil : shortcuts[account.id],
+                                isOpen: openRowID == account.id,
+                                toggle: { toggleRow(account.id) },
+                                openEditAccount: openEditAccount, openReloginFlow: openReloginFlow
+                            )
+                        }
+                    }
+                }
+                // Always-visible scroll bars must not narrow the lanes away from the axis.
+                .frame(width: MenuBarRosterLayout.popoverWidth(expanded: isRosterExpanded))
+            }
+            .frame(height: height)
+        }
+    }
+
+    private func title(of kind: RosterTimelineSection.Kind) -> String {
+        switch kind {
+        case .active: language.text("Đang dùng", "In use")
+        case .ready: language.text("Dùng được ngay", "Ready now")
+        case .waiting: language.text("Chờ reset", "Waiting for reset")
+        case .needsAction: language.text("Cần xử lý", "Needs attention")
+        case .archived: language.text("Đã cất", "Archived")
+        }
+    }
+
+    @ViewBuilder
+    private var emptyList: some View {
+        if !store.hasLoadedAccounts {
+            HStack(spacing: 8) {
+                if store.didFailInitialLoad {
+                    Text(language.text("Không tải được danh sách tài khoản.", "Couldn't load saved accounts."))
+                    Spacer(minLength: 8)
+                    Button(language.text("Thử lại", "Retry")) { store.refresh() }.controlSize(.small)
+                } else {
+                    ProgressView().controlSize(.small)
+                    Text(language.text("Đang tải danh sách tài khoản…", "Loading saved accounts…"))
+                }
+            }
+            .font(.system(size: 12))
+            .foregroundStyle(TimelinePalette.secondary)
+        } else if isSearching {
+            RosterEmptyState(
+                title: language.text("Không tìm thấy tài khoản", "No search matches"),
+                detail: language.text("Thử tên, email, gói hoặc workspace khác.", "Try another name, email, plan, or workspace."),
+                actionTitle: language.text("Xóa tìm kiếm", "Clear search")
+            ) { searchQuery = "" }
+        } else if rosterFilter != .all {
+            RosterEmptyState(
+                title: language.text("Không có tài khoản phù hợp", "No matching accounts"),
+                detail: language.text("Không có tài khoản nào khác trong mục này.", "There are no other accounts in this view."),
+                actionTitle: language.text("Xem tất cả", "Show all")
+            ) { rosterFilter = .all }
+        } else {
+            RosterEmptyState(
+                title: language.text("Chưa có tài khoản nào khác", "No other accounts"),
+                detail: language.text("Thêm tài khoản để có chỗ chuyển sang khi hết quota.", "Add one so there is somewhere to switch when quota runs out."),
+                actionTitle: language.text("Thêm tài khoản", "Add accounts"),
+                action: openAddAccountFlow
+            )
+        }
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").foregroundStyle(TimelinePalette.secondary)
+            TextField(
+                language.text("Tên, email, gói hoặc workspace", "Name, email, plan, or workspace"),
+                text: $searchQuery
+            )
+            .textFieldStyle(.plain)
+            .focused($isSearchFocused)
+            .onExitCommand(perform: toggleSearch)
+            if !searchQuery.isEmpty {
+                Button { searchQuery = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(TimelinePalette.secondary)
+                    .accessibilityLabel(language.text("Xóa tìm kiếm", "Clear search"))
+            }
+        }
+        .font(.system(size: 12))
+        .padding(.horizontal, 10)
+        .frame(height: 28)
+        .background(RoundedRectangle(cornerRadius: 6).fill(TimelinePalette.hover))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(isSearchFocused ? TimelinePalette.quota : .clear))
+    }
+
+    // MARK: - Footer
+
+    private var footer: some View {
+        VStack(spacing: 8) {
+            Rectangle().fill(TimelinePalette.line).frame(height: 1)
+            HStack(spacing: 14) {
+                automationToggle(
+                    language.text("Tự chuyển", "Auto-switch"), isOn: store.autoSwitchWhenExhausted,
+                    help: language.text(
+                        "Hết quota thì chuyển sang tài khoản còn dùng được và mở lại ChatGPT Desktop",
+                        "When quota runs out, switch to a usable account and relaunch ChatGPT Desktop"
+                    ),
+                    set: store.setAutoSwitchWhenExhausted
+                )
+                .disabled(store.isBusyForActions || store.isCheckingAutoSwitch)
+                automationToggle(
+                    language.text("Tự tiếp tục", "Auto-resume"), isOn: store.autoResumeSession,
+                    help: language.text(
+                        "Sau khi chuyển tài khoản hoặc có lại quota: tiếp tục các phiên bị dừng vì hết quota trong khoảng 6 giờ",
+                        "After switching or quota recovery: continue sessions stopped by the usage limit within about 6 hours"
+                    ),
+                    set: store.setAutoResumeSession
+                )
+                .disabled(store.isBusyForActions)
+                Spacer(minLength: 0)
+                TimelineIconButton(
+                    systemName: "magnifyingglass",
+                    help: language.text("Tìm tài khoản (⌘F)", "Search accounts (⌘F)"),
+                    isOn: isSearchVisible, action: toggleSearch
+                )
+                .keyboardShortcut("f", modifiers: .command)
+                if rosterFilter != .all {
+                    footerLink(language.text("Xem tất cả", "Show all")) { rosterFilter = .all }
+                } else if archivedCount > 0 {
+                    footerLink(language.text("\(archivedCount) đã cất", "\(archivedCount) archived")) { rosterFilter = .archived }
+                }
+            }
+            .padding(.horizontal, 16)
+        }
+        .font(.system(size: 12))
+        .foregroundStyle(TimelinePalette.secondary)
+    }
+
+    private func footerLink(_ title: String, action: @escaping () -> Void) -> some View {
+        Button {
+            openRowID = nil
+            action()
+        } label: {
+            Text(title).frame(height: 26).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .pointingHandCursor()
+    }
+
+    private func automationToggle(
+        _ title: String, isOn: Bool, help: String, set: @escaping @MainActor @Sendable (Bool) -> Void
+    ) -> some View {
+        HStack(spacing: 6) {
+            Toggle("", isOn: Binding(get: { isOn }, set: set))
+                .toggleStyle(PrismGreenSwitchToggleStyle(onColor: TimelinePalette.quota))
+                .labelsHidden()
+                .accessibilityLabel(title)
+            Text(title).fixedSize().accessibilityHidden(true)
+        }
+        .help(help)
+    }
+
+    /// Menu items do not register their shortcuts until the menu has been opened.
+    private var hiddenShortcuts: some View {
+        Group {
+            Button("") { isPinnedLive.toggle() }.keyboardShortcut("p", modifiers: .command)
+            Button("") { openSettings() }.keyboardShortcut(",", modifiers: .command)
+        }
+        .opacity(0)
+        .accessibilityHidden(true)
+    }
+
+    // MARK: - More actions
+
     private var moreActionsMenu: some View {
         Menu {
-            Button {
-                openAddAccountFlow()
-            } label: {
-                Label(
-                    language.text("Thêm tài khoản…", "Add accounts…"),
-                    systemImage: "person.badge.plus"
-                )
+            if let active = activeAccount, active.hasLunaReserve, !store.isLunaReserveActive(for: active) {
+                Button(language.text("Bật Luna Reserve", "Enable Luna Reserve")) { store.enableLunaReserve(active) }
             }
-            Button {
-                store.refreshUsage(scope: .allSaved)
-            } label: {
-                Label(
-                    language.text("Làm mới tất cả quota", "Refresh all quotas"),
-                    systemImage: "arrow.clockwise"
-                )
+            if let summary = store.tokenUsage {
+                let today = formatTokenMetric(summary.today, in: language.language)
+                let week = formatTokenMetric(summary.last7Days, in: language.language)
+                Button(language.text("Token: \(today) hôm nay, \(week) trong 7 ngày", "Tokens: \(today) today, \(week) in 7 days"), action: openOperations)
             }
-            .disabled(store.isBusyForActions || store.accounts.isEmpty)
-            Button {
+            if let outlook = store.resetOutlook {
+                Button(ResetOutlookPresentation.headline(outlook, language: language.language)) {
+                    openURL(trustedResetSourceURL(outlook.sourceUrl) ?? URL(string: "https://codex-resets.com")!)
+                }
+            }
+            Divider()
+            Picker(language.text("Hiển thị", "Show"), selection: filterSelection) {
+                Text(language.text("Tất cả", "All")).tag(0)
+                Text(language.text("Dùng được ngay", "Ready now")).tag(1)
+                Text(language.text("Chưa xác minh quota", "Unverified quota")).tag(2)
+                Text(language.text("Cần xử lý", "Needs attention")).tag(3)
+                Text(language.text("Đã cất", "Archived")).tag(4)
+            }
+            .pickerStyle(.menu)
+            Picker(language.text("Sắp xếp", "Sort by"), selection: Binding(
+                get: { store.accountSortMode }, set: store.setAccountSortMode
+            )) {
+                ForEach(AccountSortMode.allCases) { Text($0.title(in: language.language)).tag($0) }
+            }
+            .pickerStyle(.menu)
+            Toggle(language.text("Mở rộng cửa sổ", "Larger window"), isOn: $isRosterExpanded)
+            Toggle(language.text("Ghim cửa sổ (⌘P)", "Keep open (⌘P)"), isOn: $isPinnedLive)
+            Divider()
+            Button(language.text("Mở lại ChatGPT Desktop để đồng bộ phiên", "Relaunch ChatGPT Desktop to resync")) {
                 store.resyncChatGPTDesktop()
-            } label: {
-                Label(
-                    language.text("Mở lại ChatGPT Desktop để đồng bộ phiên", "Relaunch ChatGPT Desktop to resync"),
-                    systemImage: "macwindow.on.rectangle"
-                )
             }
             .disabled(store.isWorking || store.isBusyForActions)
+            Button(language.text("Xuất sao lưu…", "Export backup…")) { openBackupFlow(.export) }
+            Button(language.text("Nhập sao lưu…", "Import backup…")) { openBackupFlow(.import) }
             Divider()
-            Button { openSettings() } label: {
-                Label(language.text("Cài đặt…", "Settings…"), systemImage: "gearshape")
-            }
-            Button { openOperations() } label: {
-                Label(language.text("Vận hành…", "Operations…"), systemImage: "wrench.and.screwdriver")
-            }
-            Button { openBackupFlow(.export) } label: {
-                Label(language.text("Xuất sao lưu…", "Export backup…"), systemImage: "square.and.arrow.up")
-            }
-            Button { openBackupFlow(.import) } label: {
-                Label(language.text("Nhập sao lưu…", "Import backup…"), systemImage: "square.and.arrow.down")
-            }
-            Divider()
+            Button(language.text("Cài đặt…", "Settings…"), action: openSettings)
+            Button(language.text("Vận hành…", "Operations…"), action: openOperations)
             updateMenuItems
-            Button { openAbout() } label: {
-                Label(language.text("Giới thiệu", "About"), systemImage: "info.circle")
-            }
+            Button(language.text("Giới thiệu", "About"), action: openAbout)
             Divider()
-            Button(role: .destructive) { NSApplication.shared.terminate(nil) } label: {
-                Label(language.text("Thoát", "Quit"), systemImage: "power")
-            }
+            Button(language.text("Thoát Codex Roster", "Quit Codex Roster")) { NSApplication.shared.terminate(nil) }
         } label: {
             Image(systemName: "ellipsis")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(PrismTheme.popoverTextPrimary)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(TimelinePalette.secondary)
                 .frame(width: 26, height: 26)
-                .contentShape(Circle())
+                .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .frame(width: 26, height: 26)
-        .background(Circle().fill(PrismTheme.popoverSurfaceSoft))
         .overlay(alignment: .topTrailing) {
             if case .available = updater.state {
-                Circle()
-                    .fill(PrismTheme.statusInfo)
-                    .frame(width: 6, height: 6)
-                    .offset(x: 1, y: -1)
-                    .accessibilityHidden(true)
+                Circle().fill(TimelinePalette.quota).frame(width: 6, height: 6).accessibilityHidden(true)
             }
         }
-        .pointingHandCursor()
         .help(language.text("Thao tác khác", "More actions"))
         .accessibilityLabel(language.text("Thao tác khác", "More actions"))
     }
 
-    // MARK: - 2. Automation & Telemetry Strip
-    private var automationAndTelemetryStrip: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 12) {
-                automationTogglePill(
-                    icon: "bolt.shield.fill",
-                    title: language.text("Tự chuyển", "Auto-switch"),
-                    isOn: store.autoSwitchWhenExhausted,
-                    activeColor: PrismTheme.autoSwitch,
-                    help: language.text(
-                        "Hết quota → đổi tài khoản usable và mở lại Desktop",
-                        "When quota runs out → switch to a usable account and relaunch Desktop"
-                    ),
-                    disabled: store.isBusyForActions || store.isCheckingAutoSwitch
-                ) { store.setAutoSwitchWhenExhausted($0) }
-                .fixedSize()
-
-                automationTogglePill(
-                    icon: "arrow.uturn.backward.circle.fill",
-                    title: language.text("Tự tiếp tục", "Auto-resume"),
-                    isOn: store.autoResumeSession,
-                    activeColor: PrismTheme.accent,
-                    help: language.text(
-                        "Sau đổi tài khoản hoặc quota phục hồi: chỉ tiếp tục thread có lỗi usage-limit đã xác nhận trong ~6 giờ.",
-                        "After account switch or quota recovery: continue confirmed usage-limit threads within ~6 hours."
-                    ),
-                    disabled: store.isBusyForActions
-                ) { store.setAutoResumeSession($0) }
-                .fixedSize()
-
-                Spacer(minLength: 4)
-
-                openAIStatusBadge
-                    .fixedSize()
-            }
-
-            Rectangle()
-                .fill(PrismTheme.popoverHairline)
-                .frame(height: 0.5)
-
-            HStack(spacing: 8) {
-                Text(autoSwitchStatusCaption)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                Spacer(minLength: 4)
-
-                HStack(spacing: 8) {
-                    if let summary = store.tokenUsage {
-                        HStack(spacing: 3) {
-                            Text(language.text("Nay", "Today"))
-                                .foregroundStyle(.secondary)
-                            Text(formatTokenMetric(summary.today, in: language.language))
-                                .fontWeight(.medium)
-                                .foregroundStyle(PrismTheme.popoverTextPrimary)
-                        }
-                        .font(.system(size: 11).monospacedDigit())
-
-                        Text("·")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.tertiary)
-
-                        HStack(spacing: 3) {
-                            Text("7d")
-                                .foregroundStyle(.secondary)
-                            Text(formatTokenMetric(summary.last7Days, in: language.language))
-                                .fontWeight(.medium)
-                                .foregroundStyle(PrismTheme.popoverTextPrimary)
-                        }
-                        .font(.system(size: 11).monospacedDigit())
-                    }
-                    Button {
-                        openOperations()
-                    } label: {
-                        HStack(spacing: 2) {
-                            Text(language.text("Chi tiết", "Details"))
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 9, weight: .semibold))
-                        }
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(PrismTheme.accent)
-                    }
-                    .buttonStyle(TactilePillButtonStyle())
-                    .pointingHandCursor()
-                }
-                .fixedSize()
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(PrismTheme.popoverCardBackground)
-                .shadow(color: PrismTheme.popoverCardShadow, radius: 3, y: 1)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(PrismTheme.popoverHairline, lineWidth: 0.7)
-                )
+    private var filterSelection: Binding<Int> {
+        let filters: [RosterListFilter] = [.all, .triage(.ready), .deferredUnverified, .triage(.needsAction), .archived]
+        return Binding(
+            get: { filters.firstIndex(of: rosterFilter) ?? 0 },
+            set: { openRowID = nil; rosterFilter = filters[$0] }
         )
-    }
-
-    private func automationTogglePill(
-        icon: String,
-        title: String,
-        isOn: Bool,
-        activeColor: Color,
-        help: String,
-        disabled: Bool,
-        onChange: @escaping (Bool) -> Void
-    ) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: icon)
-                .font(PrismTheme.fontCaptionBold)
-                .foregroundStyle(isOn ? activeColor : .secondary)
-            Text(title)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(isOn ? PrismTheme.popoverTextPrimary : .secondary)
-                .lineLimit(1)
-            Toggle("", isOn: Binding(
-                get: { isOn },
-                set: { onChange($0) }
-            ))
-            .toggleStyle(PrismGreenSwitchToggleStyle(offColor: Color.primary.opacity(0.18)))
-            .labelsHidden()
-            .disabled(disabled)
-            .opacity(disabled ? 0.45 : 1)
-        }
-        .help(help)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(title)
-        .accessibilityValue(isOn ? language.text("Bật", "On") : language.text("Tắt", "Off"))
-    }
-
-    private var autoSwitchStatusCaption: String {
-        if !store.autoSwitchWhenExhausted {
-            return store.autoResumeSession
-                ? language.text("Chỉ tiếp tục sau khi đổi tay", "Resume only after manual switch")
-                : language.text("Tắt — chỉ chuyển tay", "Off — manual switch only")
-        }
-        if store.isCheckingAutoSwitch {
-            return language.text("Đang kiểm tra…", "Checking…")
-        }
-        switch store.autoSwitchState {
-        case .some(.allAccountsExhausted):
-            return language.text("Tạm dừng — hết quota", "Paused — all exhausted")
-        case .some(.bankedResetAvailable(let account, let count, _)):
-            return language.text("Banked ×\(count) · \(account)", "Banked ×\(count) · \(account)")
-        case .some(.switched(let name)):
-            return language.text("Đã chuyển → \(name)", "Switched → \(name)")
-        case .some(.switchingAccount), .some(.closingDesktop), .some(.relaunchingDesktop):
-            return language.text("Đang chuyển…", "Switching…")
-        case .some(.waitingForProcesses):
-            return language.text("Đóng ChatGPT thủ công", "Quit ChatGPT manually")
-        case .some(.generationInProgress):
-            return language.text("Chờ phiên yên…", "Waiting for idle…")
-        case .some(.waitingForLogin):
-            return language.text("Tạm dừng khi đăng nhập", "Paused while signing in")
-        case .some(.desktopRelaunchFailed), .some(.checkFailed):
-            return language.text("Lỗi — thử lại", "Failed — retry")
-        case .none:
-            if let next = readyCandidates.first {
-                return language.text("Sẵn sàng → \(next.displayName)", "Ready → \(next.displayName)")
-            }
-            return language.text("Theo dõi · active còn quota", "Monitoring · active has quota")
-        }
-    }
-
-    private var openAIStatusBadge: some View {
-        let isOperational = store.openAIStatus?.isOperational
-        let tint = isOperational.map { $0 ? PrismTheme.statusOK : PrismTheme.statusError } ?? PrismTheme.popoverTextSecondary
-        return HStack(spacing: 4) {
-            Circle()
-                .fill(tint)
-                .frame(width: 6, height: 6)
-            Text(isOperational.map {
-                $0 ? language.text("OpenAI ổn", "OpenAI OK") : language.text("Sự cố OpenAI", "OpenAI issue")
-            } ?? language.text("OpenAI —", "OpenAI —"))
-                .font(PrismTheme.fontCaptionBold)
-                .foregroundStyle(tint)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3)
-        .background(
-            Capsule()
-                .fill(PrismTheme.popoverSurfaceSoft)
-                .overlay(Capsule().strokeBorder(PrismTheme.popoverHairline, lineWidth: 0.6))
-        )
-        .accessibilityElement(children: .combine)
-    }
-
-    private func resetOutlookBadge(_ outlook: ResetOutlook) -> some View {
-        Button {
-            PrismTheme.triggerHaptic()
-            if let url = trustedResetSourceURL(outlook.sourceUrl) {
-                openURL(url)
-            } else {
-                openURL(URL(string: "https://codex-resets.com")!)
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Circle()
-                    .fill(PrismTheme.accent)
-                    .frame(width: 5, height: 5)
-                Text(ResetOutlookPresentation.headline(outlook, language: language.language))
-                    .font(PrismTheme.fontChip)
-                    .foregroundStyle(PrismTheme.popoverTextSecondary)
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2.5)
-            .background(
-                Capsule()
-                    .fill(PrismTheme.popoverSurfaceSoft)
-                    .overlay(Capsule().strokeBorder(PrismTheme.popoverHairline, lineWidth: 0.5))
-            )
-        }
-        .buttonStyle(TactilePillButtonStyle())
-        .pointingHandCursor()
-        .help(language.text(
-            "Dữ liệu từ Codex Resets (codex-resets.com) — nhấp để xem chi tiết",
-            "Data from Codex Resets (codex-resets.com) — click to view"
-        ))
-    }
-
-    // MARK: - 3. Next Action Caption
-    private func nextActionCaptionRow(_ caption: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "arrow.turn.down.right")
-                .font(PrismTheme.fontCaptionBold)
-                .foregroundStyle(PrismTheme.accent)
-            Text(caption)
-                .font(PrismTheme.fontCaption)
-                .foregroundStyle(Color(nsColor: .labelColor).opacity(0.86))
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(minHeight: MenuBarRosterLayout.nextActionCaptionHeight, alignment: .center)
-        .accessibilityLabel(language.text("Việc nên làm tiếp theo", "Next action"))
-        .accessibilityValue(caption)
-    }
-
-    // MARK: - 4. Roster Switchboard
-    private var lowerSwitchboardDeck: some View {
-        VStack(alignment: .leading, spacing: MenuBarRosterLayout.switchboardContentSpacing) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Text(language.text("Danh bạ", "Roster"))
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(PrismTheme.popoverTextPrimary)
-
-                    Text("\(filteredAccounts.count)/\(store.accounts.count)")
-                        .font(PrismTheme.fontMono)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(Capsule().fill(PrismTheme.popoverSurfaceSoft))
-
-                    Spacer(minLength: 4)
-
-                    HStack(spacing: 5) {
-                        toolbarIconButton(
-                            systemName: "magnifyingglass",
-                            active: isSearchVisible,
-                            help: language.text("Tìm kiếm tài khoản (⌘F)", "Search accounts (⌘F)")
-                        ) {
-                            toggleSearch()
-                        }
-                        .keyboardShortcut("f", modifiers: [.command])
-
-                        sortPickerMenu
-
-                        toolbarIconButton(
-                            systemName: isRosterExpanded
-                                ? "arrow.down.right.and.arrow.up.left"
-                                : "arrow.up.left.and.arrow.down.right",
-                            active: isRosterExpanded,
-                            help: language.text(
-                                "Mở rộng 2 cột / thu gọn 1 cột",
-                                "Expand 2 columns / collapse 1 column"
-                            )
-                        ) {
-                            if reduceMotion {
-                                isRosterExpanded.toggle()
-                            } else {
-                                withAnimation(PrismTheme.snapSpring) {
-                                    isRosterExpanded.toggle()
-                                }
-                            }
-                        }
-
-                        toolbarIconButton(
-                            systemName: isPinnedLive ? "pin.fill" : "pin",
-                            active: isPinnedLive,
-                            help: language.text(
-                                "Ghim mở liên tục (⌘P)",
-                                "Pin open continuously (⌘P)"
-                            )
-                        ) {
-                            isPinnedLive.toggle()
-                        }
-                        .keyboardShortcut("p", modifiers: [.command])
-                    }
-                    .fixedSize()
-                }
-                .frame(height: 26)
-
-                HStack(spacing: 2) {
-                    filterTab(label: language.text("Tất cả", "All"), filter: .all)
-                    filterTab(label: language.text("Sẵn sàng", "Ready"), filter: .triage(.ready))
-                    if store.accounts.contains(where: { $0.hasDeferredAccessTokenRefresh }) {
-                        filterTab(label: language.text("Chưa XM", "Unverified"), filter: .deferredUnverified)
-                    }
-                    if store.accounts.contains(where: { $0.triage == .needsAction }) {
-                        filterTab(label: language.text("Cần xử lý", "Needs action"), filter: .triage(.needsAction))
-                    }
-                    let archivedCount = store.accounts.filter(\.archived).count
-                    if archivedCount > 0 {
-                        filterTab(
-                            label: language.text("Đã cất \(archivedCount)", "Archived \(archivedCount)"),
-                            filter: .archived
-                        )
-                    }
-                }
-                .padding(2.5)
-                .frame(maxWidth: .infinity)
-                .frame(height: 26)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(PrismTheme.popoverSegmentTrack)
-                )
-
-                if isSearchVisible {
-                    searchBarRow
-                        .transition(reduceMotion ? .identity : .opacity.combined(with: .move(edge: .top)))
-                }
-            }
-            .frame(height: isSearchVisible ? MenuBarRosterLayout.switchboardHeaderHeight + 34 : MenuBarRosterLayout.switchboardHeaderHeight)
-
-            if filteredAccounts.isEmpty && !store.hasLoadedAccounts {
-                HStack(spacing: 8) {
-                    if store.didFailInitialLoad {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(PrismTheme.statusWarn)
-                        Text(language.text("Không tải được danh sách tài khoản.", "Could not load saved accounts."))
-                            .font(PrismTheme.fontCaption)
-                            .foregroundStyle(PrismTheme.labelSecondary)
-                        Spacer(minLength: 8)
-                        Button(language.text("Thử lại", "Retry")) { store.refresh() }
-                            .controlSize(.small)
-                    } else {
-                        ProgressView().controlSize(.small)
-                        Text(language.text("Đang tải danh sách tài khoản…", "Loading saved accounts…"))
-                            .font(PrismTheme.fontCaption)
-                            .foregroundStyle(PrismTheme.labelSecondary)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 12)
-                .frame(height: rosterGridHeight, alignment: .top)
-                .accessibilityElement(children: .combine)
-            } else if filteredAccounts.isEmpty {
-                let isSearching = isSearchVisible && !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                RosterEmptyState(
-                    title: store.accounts.isEmpty
-                        ? language.text("Chưa có tài khoản", "No saved accounts")
-                        : (isSearching
-                            ? language.text("Không tìm thấy tài khoản", "No search matches")
-                            : language.text("Không có tài khoản phù hợp", "No matching accounts")),
-                    detail: store.accounts.isEmpty
-                        ? language.text("Thêm 1 hoặc nhiều tài khoản cùng lúc để theo dõi quota và chuyển phiên.", "Add one or multiple accounts at once to track quota and switch sessions.")
-                        : (isSearching
-                            ? language.text("Thử từ khóa khác hoặc xóa bộ lọc tìm kiếm hiện tại.", "Try another query or clear the current search filter.")
-                            : language.text("Không có tài khoản trong trạng thái này. Xem lại tất cả tài khoản.", "No accounts in this state. View all saved accounts.")),
-                    actionTitle: store.accounts.isEmpty
-                        ? language.text("Thêm tài khoản", "Add accounts")
-                        : (isSearching
-                            ? language.text("Xóa tìm kiếm", "Clear search")
-                            : language.text("Xem tất cả", "Show all"))
-                ) {
-                    if store.accounts.isEmpty {
-                        openAddAccountFlow()
-                    } else if isSearching {
-                        searchQuery = ""
-                    } else {
-                        rosterFilter = .all
-                    }
-                }
-                .frame(height: rosterGridHeight, alignment: .top)
-            } else {
-                ScrollView {
-                    let accounts = orderedRosterAccounts
-                    let ranges = MenuBarRosterLayout.columnRanges(accountCount: accounts.count, columns: rosterColumnCount)
-                    let showHeaders = rosterSectionCounts.count > 1
-                    let shortcuts = switchableShortcutMap
-
-                    HStack(alignment: .top, spacing: MenuBarRosterLayout.columnSpacing) {
-                        ForEach(ranges.indices, id: \.self) { column in
-                            let range = ranges[column]
-                            VStack(alignment: .leading, spacing: MenuBarRosterLayout.rowSpacing) {
-                                ForEach(Array(accounts[range])) { account in
-                                    let index = accounts.firstIndex(where: { $0.id == account.id }) ?? range.lowerBound
-                                    let startsGroup = index == range.lowerBound || accounts[index - 1].planGroupKey != account.planGroupKey
-                                    if showHeaders && startsGroup {
-                                        let continued = index > 0 && accounts[index - 1].planGroupKey == account.planGroupKey
-                                        let count = accounts.filter { $0.planGroupKey == account.planGroupKey }.count
-                                        planGroupHeader(key: account.planGroupKey, count: count, continued: continued)
-                                            .padding(.top, index == range.lowerBound ? 0 : MenuBarRosterLayout.sectionHeaderTopGap)
-                                    }
-                                    MenuBarCompactAccountCard(
-                                        account: account,
-                                        shortcutIndex: shortcuts[account.id],
-                                        enableNumericShortcutBinding: !isSearchVisible,
-                                        justSwitchedID: $justSwitchedID,
-                                        openEditAccount: openEditAccount,
-                                        openReloginFlow: openReloginFlow
-                                    )
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .topLeading)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .top)
-                    .padding(.vertical, MenuBarRosterLayout.gridVerticalPadding / 2)
-                    .padding(.bottom, rosterNeedsScroll ? 10 : 0)
-                }
-                .scrollDisabled(!rosterNeedsScroll)
-                .frame(maxWidth: .infinity)
-                .frame(
-                    minHeight: MenuBarRosterLayout.rowHeight + MenuBarRosterLayout.gridVerticalPadding,
-                    idealHeight: rosterGridHeight,
-                    maxHeight: rosterGridHeight
-                )
-                .mask {
-                    if rosterNeedsScroll {
-                        VStack(spacing: 0) {
-                            Rectangle().fill(.black)
-                            LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                                .frame(height: 16)
-                        }
-                    } else {
-                        Rectangle().fill(.black)
-                    }
-                }
-            }
-        }
-        .padding(.horizontal, MenuBarRosterLayout.switchboardHorizontalInset)
-        .padding(.top, MenuBarRosterLayout.switchboardTopInset)
-        .padding(.bottom, MenuBarRosterLayout.switchboardBottomInset)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-    }
-
-    private var searchBarRow: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-            TextField(
-                language.text("Lọc theo tên, email, gói hoặc workspace…", "Filter by name, email, plan, or workspace…"),
-                text: $searchQuery
-            )
-            .textFieldStyle(.plain)
-            .font(.system(size: 11.5))
-            .focused($isSearchFocused)
-            .onExitCommand {
-                toggleSearch()
-            }
-
-            if !searchQuery.isEmpty {
-                Button {
-                    searchQuery = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .pointingHandCursor()
-                .accessibilityLabel(language.text("Xóa tìm kiếm", "Clear search"))
-            }
-
-            Button {
-                toggleSearch()
-            } label: {
-                Text(language.text("Đóng", "Done"))
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .pointingHandCursor()
-        }
-        .padding(.horizontal, 10)
-        .frame(height: 28)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(PrismTheme.popoverCardBackground)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(isSearchFocused ? PrismTheme.accent.opacity(0.45) : PrismTheme.popoverHairline, lineWidth: 0.8)
-                )
-        )
-    }
-
-    private func planGroupHeader(key: String, count: Int, continued: Bool) -> some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(planGroupTint(key))
-                .frame(width: 6, height: 6)
-            Text(planGroupTitle(key).uppercased() + (continued ? language.text(" · TIẾP", " · CONT.") : ""))
-                .font(.system(size: 10, weight: .semibold, design: .rounded))
-                .tracking(0.4)
-                .foregroundStyle(Color(nsColor: .labelColor).opacity(0.68))
-            Spacer(minLength: 4)
-            Text("\(count)")
-                .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                .foregroundStyle(Color(nsColor: .labelColor).opacity(0.45))
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(height: MenuBarRosterLayout.sectionHeaderHeight)
-    }
-
-    private func planGroupTint(_ key: String) -> Color {
-        switch key {
-        case "pro": return PrismTheme.violet
-        case "plus": return PrismTheme.accent
-        case "business", "enterprise": return PrismTheme.cyan
-        case "team": return PrismTheme.autoSwitch
-        case "edu": return PrismTheme.statusOK
-        default: return .secondary
-        }
-    }
-
-    private var sortPickerMenu: some View {
-        Menu {
-            ForEach(AccountSortMode.allCases) { mode in
-                Button {
-                    store.setAccountSortMode(mode)
-                } label: {
-                    if store.accountSortMode == mode {
-                        Label(mode.title(in: language.language), systemImage: "checkmark")
-                    } else {
-                        Text(mode.title(in: language.language))
-                    }
-                }
-            }
-        } label: {
-            Image(systemName: "arrow.up.arrow.down")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(PrismTheme.popoverTextPrimary)
-                .frame(width: 26, height: 26)
-                .contentShape(Circle())
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .frame(width: 26, height: 26)
-        .background(Circle().fill(PrismTheme.popoverSurfaceSoft))
-        .pointingHandCursor()
-        .help(language.text(
-            "Sắp xếp: \(store.accountSortMode.title(in: language.language))",
-            "Sort: \(store.accountSortMode.title(in: language.language))"
-        ))
-        .accessibilityLabel(language.text("Sắp xếp danh bạ", "Sort roster"))
-    }
-
-    // MARK: - 5. Footer
-    private var footerBar: some View {
-        VStack(spacing: 5) {
-            Rectangle()
-                .fill(PrismTheme.popoverHairline)
-                .frame(height: 0.5)
-            HStack(spacing: 8) {
-                if store.isSwitching {
-                    HStack(spacing: 5) {
-                        ProgressView().controlSize(.mini)
-                        Text(store.switchPhaseMessage ?? language.text("Đang chuyển tài khoản…", "Switching account…"))
-                            .font(PrismTheme.fontCaption)
-                            .foregroundStyle(PrismTheme.accent)
-                            .lineLimit(1)
-                    }
-                } else if let toast = store.toast {
-                    HStack(spacing: 5) {
-                        Image(systemName: toast.kind == .success ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                            .foregroundStyle(toast.kind == .success ? PrismTheme.statusOK : PrismTheme.statusWarn)
-                            .font(PrismTheme.fontCaption)
-                        Text(toast.text)
-                            .font(PrismTheme.fontCaption)
-                            .foregroundStyle(PrismTheme.popoverTextPrimary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                } else {
-                    Button {
-                        PrismTheme.triggerHaptic()
-                        openURL(URL(string: "https://github.com/anlvdt/codex-roster")!)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text("Codex Roster")
-                                .font(.system(size: 10.5, weight: .medium))
-                            Text(AppInfo.versionLabel.replacingOccurrences(of: "Codex Roster ", with: ""))
-                                .font(PrismTheme.fontMono)
-                                .foregroundStyle(.tertiary)
-                        }
-                        .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .pointingHandCursor()
-                }
-
-                Spacer(minLength: 4)
-
-                Button {
-                    PrismTheme.triggerHaptic()
-                    openSettings()
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "gearshape")
-                            .font(.system(size: 10, weight: .medium))
-                        Text(language.text("Cài đặt", "Settings"))
-                            .font(.system(size: 10.5, weight: .medium))
-                    }
-                    .foregroundStyle(.secondary)
-                }
-                .buttonStyle(TactilePillButtonStyle())
-                .pointingHandCursor()
-                .keyboardShortcut(",", modifiers: [.command])
-            }
-            .frame(height: 16)
-        }
     }
 
     @ViewBuilder
@@ -1187,111 +726,30 @@ struct PrismQuickSwitchDeck: View {
             .disabled(updater.state.isBusy)
         }
     }
+}
 
-    private func planGroupTitle(_ key: String) -> String {
-        switch key {
-        case "pro": return "Pro"
-        case "plus": return "Plus"
-        case "business": return "Business"
-        case "team": return "Team"
-        case "enterprise": return "Enterprise"
-        case "edu": return "Edu / K12"
-        case "free": return "Free / Go"
-        default: return language.text("Khác", "Other")
-        }
-    }
-
-    private func toolbarIconButton(
-        systemName: String,
-        active: Bool,
-        help: String,
-        busy: Bool = false,
-        disabled: Bool = false,
-        tint: Color? = nil,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button {
-            PrismTheme.triggerHaptic()
-            action()
-        } label: {
-            Group {
-                if busy {
-                    ProgressView()
-                        .controlSize(.mini)
-                } else {
-                    Image(systemName: systemName)
-                        .font(.system(size: 11, weight: .semibold))
-                }
-            }
-            .frame(width: 26, height: 26)
-            .background(
-                Circle()
-                    .fill(
-                        active
-                            ? PrismTheme.accent
-                            : (tint.map { $0.opacity(0.14) } ?? PrismTheme.popoverSurfaceSoft)
-                    )
-            )
-            .contentShape(Circle())
-            .foregroundStyle(
-                active
-                    ? PrismTheme.textOnAccent
-                    : (tint ?? PrismTheme.popoverTextPrimary)
-            )
-        }
-        .buttonStyle(TactilePillButtonStyle())
-        .pointingHandCursor()
-        .help(help)
-        .disabled(disabled || busy)
-        .accessibilityLabel(help)
-        .accessibilityAddTraits(active ? .isSelected : [])
-    }
-
-    private func filterTab(label: String, filter: RosterListFilter) -> some View {
-        let isSelected = rosterFilter == filter
-        return Button {
-            PrismTheme.triggerHaptic()
-            if reduceMotion {
-                rosterFilter = filter
-            } else {
-                withAnimation(PrismTheme.snapSpring) {
-                    rosterFilter = filter
-                }
-            }
-        } label: {
-            Text(label)
-                .font(isSelected ? PrismTheme.fontBodyCompactBold : PrismTheme.fontBodyCompactMedium)
-                .lineLimit(1)
-                .minimumScaleFactor(0.88)
-                .frame(maxWidth: .infinity)
-                .frame(height: 21)
-                .background {
-                    if isSelected {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(PrismTheme.popoverSegmentActive)
-                            .shadow(color: PrismTheme.popoverSegmentShadow, radius: 1.5, y: 0.5)
-                    }
-                }
-                .foregroundStyle(isSelected ? PrismTheme.popoverTextPrimary : PrismTheme.popoverTextSecondary)
-                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .pointingHandCursor()
-        .accessibilityLabel(label)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+private extension Date {
+    /// Forecasts are estimates; a to-the-minute time would overstate them.
+    var roundedToFiveMinutes: Date {
+        Date(timeIntervalSinceReferenceDate: (timeIntervalSinceReferenceDate / 300).rounded() * 300)
     }
 }
 
-/// Dedicated card so context menus capture this card's account ID reliably.
-private struct MenuBarCompactAccountCard: View {
+/// One account on the shared axis. Captures its own account ID for every action.
+private struct RosterTimelineRow: View {
     @EnvironmentObject private var store: AccountStore
     @EnvironmentObject private var language: LanguageStore
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let account: SavedAccount
+    let name: String
+    let now: Date
+    let emptyAt: Date?
+    let handover: Date?
+    /// The active account: taller lane, stronger color, state spelled out.
+    let isProminent: Bool
     let shortcutIndex: Int?
-    let enableNumericShortcutBinding: Bool
-    @Binding var justSwitchedID: UUID?
+    let isOpen: Bool
+    let toggle: () -> Void
     let openEditAccount: (SavedAccount) -> Void
     let openReloginFlow: (UUID) -> Void
     @State private var showsDetails = false
@@ -1299,158 +757,56 @@ private struct MenuBarCompactAccountCard: View {
 
     var body: some View {
         let targetID = account.id
-        let quota = account.usage?.fiveHour?.displayRemainingPercent
-        let week = account.usage?.weekly?.displayRemainingPercent
-        let isJustSwitched = justSwitchedID == account.id
+        let lane = QuotaTimeline.lane(for: account, now: now, emptyAt: emptyAt)
+        let state = TimelineCopy.quotaState(account, lane: lane, now: now, language.language)
+        let rowHeight: CGFloat = isProminent ? 56 : MenuBarRosterLayout.rowHeight
 
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .center, spacing: 8) {
-                Text(String(account.displayName.prefix(1)).uppercased())
-                    .font(.system(size: 12, weight: .bold, design: .rounded))
-                    .foregroundStyle(PrismTheme.quotaTextTint(percent: quota))
-                    .frame(width: 28, height: 28)
-                    .background(Circle().fill(PrismTheme.quotaTint(percent: quota).opacity(0.16)))
-
-                VStack(alignment: .leading, spacing: 1.5) {
-                    HStack(spacing: 5) {
-                        Text(account.displayName)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(PrismTheme.popoverTextPrimary)
-                            .lineLimit(1)
-                            .layoutPriority(1)
-                        if let plan = account.planLabel, !plan.isEmpty {
-                            compactPlanChip(plan)
+        return VStack(spacing: 0) {
+            Button(action: toggle) {
+                TimelineColumns {
+                    if isProminent {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(name).font(.system(size: 13, weight: .semibold))
+                            Text(state)
+                                .font(.system(size: 12).monospacedDigit())
+                                .foregroundStyle(TimelinePalette.secondary)
+                                .minimumScaleFactor(0.85)
                         }
-                        if let workspace = account.displayWorkspaceBadge {
-                            HStack(spacing: 2) {
-                                Image(systemName: "building.2")
-                                    .font(.system(size: 8.5, weight: .semibold))
-                                Text(workspace)
-                                    .font(.system(size: 9.5, weight: .semibold))
-                                    .lineLimit(1)
-                            }
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
-                            .background(Capsule().fill(PrismTheme.chipFill(PrismTheme.statusOK, opacity: 0.14)))
-                            .foregroundStyle(PrismTheme.statusOK)
-                        }
-                        if account.bankedResetCount > 0 {
-                            PrismBankedResetCountBadge(
-                                count: account.bankedResetCount,
-                                style: .card,
-                                helpText: language.text(
-                                    "\(account.displayName): \(account.bankedResetCount) lượt reset dự phòng",
-                                    "\(account.displayName): \(account.bankedResetCount) banked resets"
-                                )
-                            )
+                    } else {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(shortcutIndex.map(String.init) ?? "")
+                                .font(.system(size: 11).monospacedDigit())
+                                .foregroundStyle(TimelinePalette.secondary)
+                                .frame(width: 10, alignment: .leading)
+                            Text(name).font(.system(size: 13, weight: .medium))
                         }
                     }
-                    Text(account.email)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                } lane: {
+                    QuotaLaneView(
+                        lane: lane, now: now, handover: handover, height: isProminent ? 40 : 16, rowHeight: rowHeight,
+                        tint: isProminent ? TimelinePalette.quota : TimelinePalette.quotaQuiet,
+                        language: language.language
+                    )
+                } week: {
+                    WeeklyRemainingLabel(account: account)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                Button { showsDetails.toggle() } label: {
-                    Image(systemName: "info.circle")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(PrismTheme.popoverTextSecondary.opacity(isHovered ? 0.9 : 0.45))
-                        .frame(width: 22, height: 22)
-                        .background(Circle().fill(isHovered ? PrismTheme.popoverSurfaceSoft : Color.clear))
-                        .contentShape(Circle())
-                }
-                .buttonStyle(TactilePillButtonStyle())
-                .pointingHandCursor()
-                .help(language.text("Chi tiết tài khoản", "Account details"))
-                .accessibilityLabel(language.text("Chi tiết \(account.displayName)", "Details for \(account.displayName)"))
-                .popover(isPresented: $showsDetails) { accountDetails }
-
-                Group {
-                    if account.archived {
-                        Label(language.text("Đã cất", "Archived"), systemImage: "archivebox")
-                            .font(PrismTheme.fontCaptionBold)
-                            .foregroundStyle(.secondary)
-                    } else if account.isActive {
-                        HStack(spacing: 3) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 10))
-                            Text(language.text("Đang dùng", "Active"))
-                                .font(PrismTheme.fontCaptionBold)
-                        }
-                        .foregroundStyle(PrismTheme.statusOK)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4.5)
-                        .background(Capsule().fill(PrismTheme.statusOK.opacity(0.14)))
-                    } else if account.requiresLogin {
-                        Button {
-                            guard accountForContextMenuAction(in: store.accounts, capturedID: targetID) != nil else { return }
-                            openReloginFlow(targetID)
-                        } label: {
-                            Text("Login")
-                                .font(PrismTheme.fontCaptionBold)
-                                .foregroundStyle(PrismTheme.statusWarn)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4.5)
-                                .background(Capsule().fill(PrismTheme.statusWarn.opacity(0.16)))
-                        }
-                        .buttonStyle(TactilePillButtonStyle())
-                        .pointingHandCursor()
-                    } else if canOfferSwitch {
-                        if let shortcutIndex, enableNumericShortcutBinding {
-                            switchButton(targetID: targetID, shortcutIndex: shortcutIndex)
-                                .help(manualSwitchHelp)
-                                .keyboardShortcut(KeyEquivalent(Character("\(shortcutIndex)")), modifiers: [])
-                        } else {
-                            switchButton(targetID: targetID, shortcutIndex: shortcutIndex)
-                                .help(manualSwitchHelp)
-                        }
-                    }
-                }
-                .fixedSize()
+                .lineLimit(1)
+                .foregroundStyle(TimelinePalette.ink)
+                .padding(.horizontal, 16)
+                .frame(height: rowHeight)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .help("\(account.email)\n\(state)")
+            .accessibilityLabel(accessibilityText(state))
+            .accessibilityHint(language.text("Mở thao tác cho tài khoản", "Shows account actions"))
 
-            HStack(spacing: 12) {
-                quotaLabel(account.usage?.primaryWindowLabel ?? "5h", percent: quota)
-                if account.usage?.showsWeeklyWindow ?? true {
-                    quotaLabel(language.text("Tuần", "7d"), percent: week)
-                }
-            }
-            .padding(.leading, 36)
+            if isOpen { openActions(state: state) }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .frame(height: MenuBarRosterLayout.rowHeight, alignment: .center)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(
-                    isJustSwitched
-                        ? PrismTheme.chipFill(PrismTheme.accent, opacity: 0.14)
-                        : (account.isActive
-                            ? PrismTheme.popoverCardActiveBackground
-                            : (isHovered ? PrismTheme.popoverCardHoverBackground : PrismTheme.popoverCardBackground))
-                )
-                .shadow(color: PrismTheme.popoverCardShadow, radius: isHovered ? 4 : 2.5, y: 1)
-                .overlay {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(
-                            account.isActive
-                                ? PrismTheme.statusOK.opacity(0.45)
-                                : (isHovered ? PrismTheme.popoverBorderSoft : PrismTheme.popoverHairline),
-                            lineWidth: account.isActive ? 1.0 : 0.6
-                        )
-                }
-        )
-        .onHover { hovering in
-            if reduceMotion {
-                isHovered = hovering
-            } else {
-                withAnimation(.easeOut(duration: 0.14)) {
-                    isHovered = hovering
-                }
-            }
-        }
+        .background(isOpen || isHovered ? TimelinePalette.hover : .clear)
+        .background { shortcutButton(targetID: targetID) }
+        .onHover { isHovered = $0 }
+        .popover(isPresented: $showsDetails) { accountDetails }
         .contextMenu {
             if canOfferSwitch && !account.requiresLogin {
                 Button {
@@ -1539,6 +895,73 @@ private struct MenuBarCompactAccountCard: View {
         !account.archived && !account.usageErrorBlocksActivation
     }
 
+    private func accessibilityText(_ state: String) -> String {
+        let week = account.usage?.weekly.map {
+            language.text(", tuần còn \($0.displayRemainingPercent)%", ", week \($0.displayRemainingPercent)% left")
+        }
+        return "\(name), \(state)\(week ?? "")"
+    }
+
+    @ViewBuilder
+    private func shortcutButton(targetID: UUID) -> some View {
+        if let shortcutIndex {
+            Button("") { activate(targetID) }
+                .keyboardShortcut(KeyEquivalent(Character("\(shortcutIndex)")), modifiers: [])
+                .disabled(store.isBusyForActions || store.isWorking)
+                .opacity(0)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private func activate(_ id: UUID) {
+        PrismTheme.triggerHaptic()
+        guard let target = accountForContextMenuAction(in: store.accounts, capturedID: id) else { return }
+        store.activate(target, force: true)
+    }
+
+    private func openActions(state: String) -> some View {
+        // The active row and sign-in rows already spell their state out above.
+        let facts = [isProminent || account.requiresLogin ? nil : state, account.planLabel, account.displayWorkspaceBadge,
+                     account.bankedResetCount > 0
+                         ? language.text("\(account.bankedResetCount) reset dự phòng", "\(account.bankedResetCount) banked resets") : nil]
+            .compactMap { $0 }.filter { !$0.isEmpty }
+        return HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(account.email).truncationMode(.middle)
+                Text(facts.joined(separator: ", "))
+            }
+            .lineLimit(1)
+            .foregroundStyle(TimelinePalette.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if account.requiresLogin {
+                action(language.text("Đăng nhập lại", "Sign in again")) { openReloginFlow(account.id) }
+            } else if canOfferSwitch && !account.isActive {
+                action(language.text("Chuyển sang", "Switch")) { activate(account.id) }
+                    .help(manualSwitchHelp)
+                    .disabled(store.isBusyForActions || store.isWorking)
+            }
+            action(language.text("Chi tiết", "Details")) { showsDetails = true }
+        }
+        .font(.system(size: 12))
+        .padding(.leading, isProminent ? 16 : 34)
+        .padding(.trailing, 16)
+        .padding(.bottom, 6)
+        .frame(height: MenuBarRosterLayout.rowDetailHeight)
+    }
+
+    private func action(_ title: String, perform: @escaping () -> Void) -> some View {
+        Button(action: perform) {
+            Text(title)
+                .fontWeight(.medium)
+                .foregroundStyle(TimelinePalette.quota)
+                .frame(height: 26)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(TactilePillButtonStyle())
+        .pointingHandCursor()
+        .fixedSize()
+    }
+
     private func compactPlanChip(_ plan: String) -> some View {
         let lower = plan.lowercased()
         let tint: Color
@@ -1560,15 +983,6 @@ private struct MenuBarCompactAccountCard: View {
             .padding(.vertical, 1.5)
             .background(Capsule().fill(tint == .secondary ? PrismTheme.popoverSurfaceSoft : tint.opacity(0.14)))
             .fixedSize()
-    }
-
-    private func quotaLabel(_ title: String, percent: Int?) -> some View {
-        RosterQuotaMeter(
-            title: title,
-            remaining: percent,
-            remainingLabel: language.text("Quota còn lại", "Remaining quota"),
-            inline: true
-        )
     }
 
     private var accountDetails: some View {
@@ -1711,79 +1125,17 @@ private struct MenuBarCompactAccountCard: View {
         .font(.system(size: 11.5))
     }
 
-    private func switchButton(targetID: UUID, shortcutIndex: Int?) -> some View {
-        let isTopNext = shortcutIndex == 1
-        let pillFill: Color = isHovered
-            ? PrismTheme.accent
-            : (isTopNext ? PrismTheme.accent.opacity(0.11) : PrismTheme.popoverSurfaceSoft)
-        let pillText: Color = isHovered
-            ? PrismTheme.textOnAccent
-            : (isTopNext ? PrismTheme.accent : PrismTheme.popoverTextPrimary)
-        let pillStroke: Color = isHovered
-            ? PrismTheme.accent
-            : (isTopNext ? PrismTheme.accent.opacity(0.28) : PrismTheme.popoverHairline)
-        let badgeFill: Color = isHovered
-            ? Color.white.opacity(0.24)
-            : (isTopNext ? PrismTheme.accent.opacity(0.14) : Color.primary.opacity(0.08))
-        let badgeText: Color = isHovered
-            ? Color.white
-            : (isTopNext ? PrismTheme.accent : PrismTheme.popoverTextSecondary)
-
-        return Button {
-            PrismTheme.triggerHaptic()
-            if reduceMotion {
-                justSwitchedID = targetID
-            } else {
-                withAnimation(PrismTheme.pressFeedback) {
-                    justSwitchedID = targetID
-                }
-            }
-            guard let target = accountForContextMenuAction(in: store.accounts, capturedID: targetID) else { return }
-            store.activate(target, force: true)
-        } label: {
-            HStack(spacing: 4) {
-                if let shortcutIndex {
-                    Text("\(shortcutIndex)")
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                        .foregroundStyle(badgeText)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .background(Capsule().fill(badgeFill))
-                }
-                Text(language.text("Đổi", "Switch"))
-                    .font(PrismTheme.fontCaptionBold)
-            }
-            .foregroundStyle(pillText)
-            .padding(.horizontal, shortcutIndex == nil ? 10 : 8)
-            .padding(.vertical, 4.5)
-            .background(
-                Capsule()
-                    .fill(pillFill)
-                    .overlay(Capsule().strokeBorder(pillStroke, lineWidth: 0.7))
-            )
-        }
-        .accessibilityLabel(language.text(
-            "Đổi sang \(accountForContextMenuAction(in: store.accounts, capturedID: targetID)?.displayName ?? "")",
-            "Switch to \(accountForContextMenuAction(in: store.accounts, capturedID: targetID)?.displayName ?? "")"
-        ))
-        .buttonStyle(TactilePillButtonStyle())
-        .pointingHandCursor()
-        .disabled(store.isBusyForActions || store.isWorking)
-        .opacity(store.isBusyForActions ? 0.6 : 1.0)
-        .fixedSize()
-    }
-
     private var manualSwitchHelp: String {
         if account.hasDeferredAccessTokenRefresh {
             return language.text(
-                "Quota chưa xác minh nhưng phiên vẫn chuyển được thủ công. Chỉ Login khi thật sự cần đăng nhập lại.",
-                "Quota is unverified, but you can still switch this session manually. Use Login only when sign-in is required."
+                "Quota chưa xác minh nhưng phiên vẫn chuyển được.",
+                "Quota is unverified, but you can still switch to this session."
             )
         }
         if !account.isUsableForSwitch {
             return language.text(
-                "Chuyển thủ công — không cần quota usable (khác Ready/tự chuyển).",
-                "Manual switch — usable quota not required (unlike Ready / auto-switch)."
+                "Vẫn chuyển được dù tài khoản này đang hết quota.",
+                "You can still switch even though this account is out of quota."
             )
         }
         return language.text("Chuyển sang tài khoản này", "Switch to this account")
@@ -1846,91 +1198,5 @@ private struct MenuBarCompactAccountCard: View {
             ),
             PrismTheme.resetProximityTint(window: window, kind: kind)
         )
-    }
-}
-
-/// Data-age chip for quota surfaces. Warns once the reading is older than 10 minutes.
-struct QuotaFreshnessLabel: View {
-    let fetchedAt: Date?
-    @EnvironmentObject private var language: LanguageStore
-
-    private static let staleAfter: TimeInterval = 10 * 60
-
-    var body: some View {
-        let text: String
-        let stale: Bool
-        if let fetchedAt {
-            let age = max(0, Date().timeIntervalSince(fetchedAt))
-            stale = age > Self.staleAfter
-            let minutes = Int(age / 60)
-            if minutes < 1 {
-                text = language.text("vừa cập nhật", "updated just now")
-            } else {
-                text = language.text("cập nhật \(minutes)p trước", "updated \(minutes)m ago")
-            }
-        } else {
-            stale = false
-            text = language.text("chưa có dữ liệu quota", "no quota data yet")
-        }
-        return HStack(spacing: 4) {
-            Image(systemName: stale ? "exclamationmark.triangle.fill" : "clock")
-                .font(.system(size: 9, weight: .semibold))
-            Text(text)
-                .font(PrismTheme.fontCaption)
-        }
-        .foregroundStyle(stale ? PrismTheme.statusWarn : PrismTheme.labelSecondary)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(text)
-    }
-}
-
-/// Forecast against the reset deadline for one window.
-struct QuotaRunway {
-    let minutesToEmpty: Double
-    let minutesUntilReset: Double
-    let confidence: String
-
-    /// True when the window is projected to drain before it resets.
-    var runsOutBeforeReset: Bool { minutesToEmpty < minutesUntilReset }
-
-    /// Marker position on the bar: how much of the runway is consumed.
-    var fraction: Double {
-        guard minutesUntilReset > 0 else { return 1 }
-        return min(1, max(0, minutesToEmpty / minutesUntilReset))
-    }
-}
-
-/// Thin runway bar: green when the window outlives its reset, orange when it runs out early.
-struct QuotaRunwayBar: View {
-    let runway: QuotaRunway
-    @EnvironmentObject private var language: LanguageStore
-
-    var body: some View {
-        let confident = runway.confidence != "low"
-        let tint: Color = !confident
-            ? PrismTheme.labelSecondary
-            : (runway.runsOutBeforeReset ? PrismTheme.statusWarn : PrismTheme.statusOK)
-        let caption = !confident
-            ? language.text("chưa đủ mẫu để dự báo", "not enough samples to forecast")
-            : (runway.runsOutBeforeReset
-                ? language.text("dự báo cạn trước khi reset", "forecast: empties before reset")
-                : language.text("dự báo đủ tới lúc reset", "forecast: lasts until reset"))
-
-        return VStack(alignment: .leading, spacing: 3) {
-            GeometryReader { geometry in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(PrismTheme.trackFill)
-                    Capsule()
-                        .fill(tint.opacity(0.85))
-                        .frame(width: max(4, geometry.size.width * runway.fraction))
-                }
-            }
-            .frame(height: 4)
-            Text(caption)
-                .font(PrismTheme.fontCaption)
-                .foregroundStyle(tint)
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(caption)
     }
 }

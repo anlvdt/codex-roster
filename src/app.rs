@@ -62,6 +62,8 @@ fn account_view(
         name: account.name,
         custom_label: account.custom_label,
         plan_label: account.plan_label,
+        workspace_id: account.workspace_id,
+        workspace_name: account.workspace_name,
         environment: account.environment,
         is_active: active_id.is_some_and(|id| id == account.id),
         created_at: account.created_at,
@@ -77,6 +79,16 @@ fn match_saved_account<'a>(
     accounts: &'a [SavedAccountMetadata],
     identity: &DisplayIdentity,
 ) -> Option<&'a SavedAccountMetadata> {
+    if let Some(incoming_ws) =
+        crate::model::normalized_workspace_id(identity.workspace_id.as_deref())
+        && let Some(exact) = accounts.iter().find(|account| {
+            crate::model::normalized_workspace_id(account.workspace_id.as_deref())
+                == Some(incoming_ws)
+                && saved_identity(account).matches(identity)
+        })
+    {
+        return Some(exact);
+    }
     accounts
         .iter()
         .find(|account| saved_identity(account).matches(identity))
@@ -88,23 +100,37 @@ fn account_view_matches_identity(account: &AccountView, identity: &DisplayIdenti
         subject: account.subject.clone(),
         name: account.name.clone(),
         plan_label: account.plan_label.clone(),
+        workspace_id: account.workspace_id.clone(),
+        workspace_name: account.workspace_name.clone(),
     }
     .matches(identity)
 }
 
-fn saved_identity(account: &SavedAccountMetadata) -> DisplayIdentity {
+pub(crate) fn saved_identity(account: &SavedAccountMetadata) -> DisplayIdentity {
     DisplayIdentity {
         email: account.email.clone(),
         subject: account.subject.clone(),
         name: account.name.clone(),
         plan_label: account.plan_label.clone(),
+        workspace_id: account.workspace_id.clone(),
+        workspace_name: account.workspace_name.clone(),
     }
 }
 
 fn subject_bound_identity_matches(expected: &DisplayIdentity, snapshot: &DisplayIdentity) -> bool {
-    match (&expected.subject, &snapshot.subject) {
+    let subject_ok = match (&expected.subject, &snapshot.subject) {
         (Some(left), Some(right)) => left == right,
         _ => false,
+    };
+    if !subject_ok {
+        return false;
+    }
+    match (
+        crate::model::normalized_workspace_id(expected.workspace_id.as_deref()),
+        crate::model::normalized_workspace_id(snapshot.workspace_id.as_deref()),
+    ) {
+        (Some(left), Some(right)) => left == right,
+        _ => true,
     }
 }
 

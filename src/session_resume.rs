@@ -52,6 +52,7 @@ const INDEX_FILE: &str = "session-resume.json";
 const LOCK_FILE: &str = "session-resume.lock";
 const LOOKBACK_DAYS: i64 = 14;
 const MAX_META_LINES: usize = 8;
+const MAX_META_BYTES: u64 = 256 * 1024;
 /// Tolerate small clock skew between activate timestamp and rollout mtime.
 const ACTIVATED_GRACE: Duration = Duration::from_secs(5);
 /// Usage-limit / abort interrupts: must cover OpenAI’s ~5-hour quota window
@@ -299,10 +300,7 @@ pub fn has_fresh_nonempty_pending_continues(app_data_dir: &Path) -> Result<bool>
     ))
 }
 
-fn pending_continues_are_fresh_nonempty(
-    index: &SessionResumeIndex,
-    now: OffsetDateTime,
-) -> bool {
+fn pending_continues_are_fresh_nonempty(index: &SessionResumeIndex, now: OffsetDateTime) -> bool {
     let Some(pending) = index.pending_continues.as_ref() else {
         return false;
     };
@@ -600,13 +598,7 @@ fn discover_interrupted_sessions_with(
 ) -> Result<Vec<DiscoveredSession>> {
     let now_odt = OffsetDateTime::now_utc();
     let local_offset = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
-    discover_interrupted_sessions_at(
-        codex_root,
-        SystemTime::now(),
-        now_odt,
-        local_offset,
-        mode,
-    )
+    discover_interrupted_sessions_at(codex_root, SystemTime::now(), now_odt, local_offset, mode)
 }
 
 fn discover_interrupted_sessions_at(
@@ -1082,7 +1074,7 @@ fn parse_user_session_meta(path: &Path, modified: SystemTime) -> Result<Option<D
             return Err(error).with_context(|| format!("failed to read {}", path.display()));
         }
     };
-    let reader = BufReader::new(file);
+    let reader = BufReader::new(file.take(MAX_META_BYTES));
     for (index, line) in reader.lines().enumerate() {
         if index >= MAX_META_LINES {
             break;
@@ -1398,11 +1390,7 @@ mod tests {
                 // Outside the resume window via event timestamp (mtime alone is ignored).
                 "stale" => {
                     let old = OffsetDateTime::now_utc() - time::Duration::hours(8);
-                    append_event_at(
-                        &path,
-                        &old,
-                        serde_json::json!({"type":"task_started"}),
-                    );
+                    append_event_at(&path, &old, serde_json::json!({"type":"task_started"}));
                 }
                 _ => {}
             }
@@ -1422,7 +1410,9 @@ mod tests {
         // Live recovery: only explicit interrupts (not bare in-flight).
         let live = discover_interrupted_sessions(&root).unwrap();
         assert_eq!(
-            live.iter().map(|s| s.session_id.as_str()).collect::<Vec<_>>(),
+            live.iter()
+                .map(|s| s.session_id.as_str())
+                .collect::<Vec<_>>(),
             vec!["blocked-b"]
         );
         // Capture-for-switch also freezes the in-flight active turn.
@@ -1444,7 +1434,12 @@ mod tests {
         let temp = tempdir().unwrap();
         let root = temp.path().join("codex");
         let path = day_dir(&root).join("rollout-switch-interrupt.jsonl");
-        write_rollout(&path, "switch-interrupt", temp.path().to_str().unwrap(), "user");
+        write_rollout(
+            &path,
+            "switch-interrupt",
+            temp.path().to_str().unwrap(),
+            "user",
+        );
         append_event(&path, serde_json::json!({"type":"task_started"}));
         append_event(
             &path,
@@ -1455,7 +1450,12 @@ mod tests {
         assert_eq!(sessions[0].session_id, "switch-interrupt");
         // user_cancelled must stay excluded
         let cancelled = day_dir(&root).join("rollout-user-cancel.jsonl");
-        write_rollout(&cancelled, "user-cancel", temp.path().to_str().unwrap(), "user");
+        write_rollout(
+            &cancelled,
+            "user-cancel",
+            temp.path().to_str().unwrap(),
+            "user",
+        );
         append_event(&cancelled, serde_json::json!({"type":"task_started"}));
         append_event(
             &cancelled,
@@ -1627,6 +1627,16 @@ mod tests {
         assert!(!rollout_needs_continue(&path).unwrap());
         append_event(&path, serde_json::json!({"type":"task_complete"}));
         assert!(!rollout_needs_continue(&path).unwrap());
+    }
+
+    #[test]
+    fn parse_user_session_meta_caps_oversized_single_line() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("rollout-oversized.jsonl");
+        let giant = vec![b'a'; 512 * 1024];
+        fs::write(&path, giant).unwrap();
+        let parsed = parse_user_session_meta(&path, SystemTime::now()).unwrap();
+        assert!(parsed.is_none());
     }
 
     #[test]

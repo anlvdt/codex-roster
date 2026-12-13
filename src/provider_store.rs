@@ -49,6 +49,8 @@ impl ProviderSavedAccount {
             name: self.identity.name.clone(),
             custom_label: self.custom_label.clone(),
             plan_label: self.identity.plan_label.clone(),
+            workspace_id: self.identity.workspace_id.clone(),
+            workspace_name: self.identity.workspace_name.clone(),
             environment: self.environment.clone(),
             is_active,
             created_at: self.created_at,
@@ -528,6 +530,8 @@ mod tests {
             subject: Some(subject.to_owned()),
             name: None,
             plan_label: None,
+            workspace_id: None,
+            workspace_name: None,
         }
     }
 

@@ -365,6 +365,8 @@ where
                 current.name = legacy.name;
                 current.custom_label = legacy.custom_label;
                 current.plan_label = legacy.plan_label;
+                current.workspace_id = legacy.workspace_id;
+                current.workspace_name = legacy.workspace_name;
                 current.provider = legacy.provider;
                 current.secret_key = legacy.secret_key;
                 current.cached_usage = legacy.cached_usage;
@@ -454,16 +456,8 @@ where
         let mut index = self.index_store.load_index()?;
         let now = OffsetDateTime::now_utc();
         let encoded_snapshot = encode_snapshot(snapshot)?;
-        let existing_index = index.accounts.iter().position(|account| {
-            &account.environment == environment
-                && DisplayIdentity {
-                    email: account.email.clone(),
-                    subject: account.subject.clone(),
-                    name: account.name.clone(),
-                    plan_label: account.plan_label.clone(),
-                }
-                .matches(identity)
-        });
+        let existing_index =
+            self.find_matching_account_position(&index.accounts, environment, identity);
 
         let (metadata, created) = if let Some(position) = existing_index {
             let account = &mut index.accounts[position];
@@ -471,6 +465,19 @@ where
             account.subject = identity.subject.clone();
             account.name = identity.name.clone();
             account.plan_label = identity.plan_label.clone();
+            if let Some(workspace_id) =
+                crate::model::normalized_workspace_id(identity.workspace_id.as_deref())
+            {
+                account.workspace_id = Some(workspace_id.to_owned());
+            }
+            if let Some(workspace_name) = identity
+                .workspace_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                account.workspace_name = Some(workspace_name.to_owned());
+            }
             // Saving only proves that a local auth bundle exists. Preserve any
             // server-auth marker until a successful usage/refresh request proves
             // that the replacement session is accepted by OpenAI.
@@ -487,6 +494,8 @@ where
                 name: identity.name.clone(),
                 custom_label: None,
                 plan_label: identity.plan_label.clone(),
+                workspace_id: identity.workspace_id.clone(),
+                workspace_name: identity.workspace_name.clone(),
                 secret_key: format!("snapshot:{id}"),
                 created_at: now,
                 updated_at: now,
@@ -573,6 +582,19 @@ where
         account.subject = identity.subject.clone();
         account.name = identity.name.clone();
         account.plan_label = identity.plan_label.clone();
+        if let Some(workspace_id) =
+            crate::model::normalized_workspace_id(identity.workspace_id.as_deref())
+        {
+            account.workspace_id = Some(workspace_id.to_owned());
+        }
+        if let Some(workspace_name) = identity
+            .workspace_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            account.workspace_name = Some(workspace_name.to_owned());
+        }
         account.cached_usage = usage.clone();
         account.cached_usage_error = None;
         let metadata = account.clone();
@@ -672,6 +694,8 @@ where
                     subject: metadata.subject,
                     name: metadata.name,
                     plan_label: metadata.plan_label,
+                    workspace_id: metadata.workspace_id,
+                    workspace_name: metadata.workspace_name,
                 },
                 custom_label: metadata.custom_label,
                 archived: metadata.archived,
@@ -884,13 +908,7 @@ where
                     crate::codex::validate_snapshot(&account.snapshot).is_err()
                         || !crate::codex::identity_from_snapshot(&account.snapshot).is_ok_and(
                             |identity| {
-                                let key = identity
-                                    .subject
-                                    .as_deref()
-                                    .map(|subject| format!("subject:{subject}"))
-                                    .unwrap_or_else(|| {
-                                        format!("email:{}", identity.email.to_ascii_lowercase())
-                                    });
+                                let key = backup_identity_key(&identity);
                                 backup_identity_matches_snapshot(&account.identity, &identity)
                                     && seen_identities.insert(key)
                             },
@@ -954,33 +972,35 @@ where
                     "backup metadata identity does not match its authentication snapshot"
                 ));
             }
-            let identity_key = snapshot_identity
-                .subject
-                .as_deref()
-                .map(|subject| format!("subject:{subject}"))
-                .unwrap_or_else(|| {
-                    format!("email:{}", snapshot_identity.email.to_ascii_lowercase())
-                });
+            let identity_key = backup_identity_key(&snapshot_identity);
             if !seen_identities.insert(identity_key) {
                 return Err(anyhow!("backup contains duplicate account identities"));
             }
             let encoded_snapshot = encode_snapshot(&account.snapshot)?;
-            let position = index.accounts.iter().position(|saved| {
-                &saved.environment == environment
-                    && DisplayIdentity {
-                        email: saved.email.clone(),
-                        subject: saved.subject.clone(),
-                        name: saved.name.clone(),
-                        plan_label: saved.plan_label.clone(),
-                    }
-                    .matches(&snapshot_identity)
-            });
+            let position = self.find_matching_account_position(
+                &index.accounts,
+                environment,
+                &snapshot_identity,
+            );
             let metadata = if let Some(position) = position {
                 let saved = &mut index.accounts[position];
                 saved.email = snapshot_identity.email.clone();
                 saved.subject = snapshot_identity.subject.clone();
                 saved.name = snapshot_identity.name.clone();
                 saved.plan_label = snapshot_identity.plan_label.clone();
+                if let Some(workspace_id) =
+                    crate::model::normalized_workspace_id(snapshot_identity.workspace_id.as_deref())
+                {
+                    saved.workspace_id = Some(workspace_id.to_owned());
+                }
+                if let Some(workspace_name) = snapshot_identity
+                    .workspace_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    saved.workspace_name = Some(workspace_name.to_owned());
+                }
                 saved.custom_label = account
                     .custom_label
                     .filter(|label| !label.trim().is_empty());
@@ -1003,6 +1023,8 @@ where
                         .custom_label
                         .filter(|label| !label.trim().is_empty()),
                     plan_label: snapshot_identity.plan_label.clone(),
+                    workspace_id: snapshot_identity.workspace_id.clone(),
+                    workspace_name: snapshot_identity.workspace_name.clone(),
                     secret_key: format!("snapshot:{id}"),
                     created_at: now,
                     updated_at: now,
@@ -1212,6 +1234,157 @@ where
         Ok(())
     }
 
+    pub fn has_matching_account(
+        &self,
+        environment: &EnvironmentKind,
+        identity: &DisplayIdentity,
+    ) -> Result<bool> {
+        let accounts = self.list_accounts(environment)?;
+        Ok(self.find_matching_account(&accounts, identity).is_some())
+    }
+
+    pub fn find_matching_account(
+        &self,
+        accounts: &[SavedAccountMetadata],
+        identity: &DisplayIdentity,
+    ) -> Option<Uuid> {
+        if let Some(incoming_ws) =
+            crate::model::normalized_workspace_id(identity.workspace_id.as_deref())
+            && let Some(exact) = accounts.iter().find(|account| {
+                crate::model::normalized_workspace_id(account.workspace_id.as_deref())
+                    == Some(incoming_ws)
+                    && self.effective_identity_matches(account, identity)
+            })
+        {
+            return Some(exact.id);
+        }
+        accounts
+            .iter()
+            .find(|account| self.effective_identity_matches(account, identity))
+            .map(|account| account.id)
+    }
+
+    fn find_matching_account_position(
+        &self,
+        accounts: &[SavedAccountMetadata],
+        environment: &EnvironmentKind,
+        identity: &DisplayIdentity,
+    ) -> Option<usize> {
+        if let Some(incoming_ws) =
+            crate::model::normalized_workspace_id(identity.workspace_id.as_deref())
+            && let Some(exact) = accounts.iter().position(|account| {
+                &account.environment == environment
+                    && crate::model::normalized_workspace_id(account.workspace_id.as_deref())
+                        == Some(incoming_ws)
+                    && self.effective_identity_matches(account, identity)
+            })
+        {
+            return Some(exact);
+        }
+        accounts.iter().position(|account| {
+            &account.environment == environment
+                && self.effective_identity_matches(account, identity)
+        })
+    }
+
+    fn resolved_workspace_id(&self, saved: &SavedAccountMetadata) -> Option<String> {
+        if let Some(ws) = crate::model::normalized_workspace_id(saved.workspace_id.as_deref()) {
+            return Some(ws.to_owned());
+        }
+        let encoded = self.secret_store.load(&saved.secret_key).ok()??;
+        let blob = decode_snapshot(&encoded).ok()?;
+        let snapshot_identity = crate::codex::identity_from_snapshot(&blob).ok()?;
+        crate::model::normalized_workspace_id(snapshot_identity.workspace_id.as_deref())
+            .map(str::to_owned)
+    }
+
+    pub fn needs_workspace_metadata_backfill(&self, environment: &EnvironmentKind) -> bool {
+        let Ok(accounts) = self.list_accounts(environment) else {
+            return false;
+        };
+        accounts.iter().any(|account| {
+            crate::model::normalized_workspace_id(account.workspace_id.as_deref()).is_none()
+        })
+    }
+
+    pub fn backfill_workspace_metadata(&self, environment: &EnvironmentKind) -> Result<bool> {
+        let mut index = self.index_store.load_index()?;
+        let mut updated = false;
+        for account in &mut index.accounts {
+            if &account.environment != environment {
+                continue;
+            }
+            if crate::model::normalized_workspace_id(account.workspace_id.as_deref()).is_some() {
+                continue;
+            }
+            let Ok(Some(encoded)) = self.secret_store.load(&account.secret_key) else {
+                continue;
+            };
+            let Ok(blob) = decode_snapshot(&encoded) else {
+                continue;
+            };
+            let Ok(snapshot_identity) = crate::codex::identity_from_snapshot(&blob) else {
+                continue;
+            };
+            if let Some(workspace_id) =
+                crate::model::normalized_workspace_id(snapshot_identity.workspace_id.as_deref())
+            {
+                account.workspace_id = Some(workspace_id.to_owned());
+                updated = true;
+            }
+            if account.workspace_name.is_none()
+                && let Some(workspace_name) = snapshot_identity
+                    .workspace_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+            {
+                account.workspace_name = Some(workspace_name.to_owned());
+                updated = true;
+            }
+            if account.plan_label.is_none()
+                && let Some(plan_label) = snapshot_identity.plan_label
+            {
+                account.plan_label = Some(plan_label);
+                updated = true;
+            }
+        }
+        if updated {
+            self.index_store.save_index(&index)?;
+        }
+        Ok(updated)
+    }
+
+    fn effective_identity_matches(
+        &self,
+        saved: &SavedAccountMetadata,
+        incoming: &DisplayIdentity,
+    ) -> bool {
+        let mut candidate = crate::app::saved_identity(saved);
+        if !candidate.matches(incoming) {
+            return false;
+        }
+        if crate::model::normalized_workspace_id(candidate.workspace_id.as_deref()).is_none()
+            && crate::model::normalized_workspace_id(incoming.workspace_id.as_deref()).is_some()
+        {
+            candidate.workspace_id = self.resolved_workspace_id(saved);
+        }
+        candidate.matches(incoming)
+    }
+
+    fn workspace_matches_or_unbounded(
+        &self,
+        saved: &SavedAccountMetadata,
+        incoming: &DisplayIdentity,
+    ) -> bool {
+        let incoming_ws = crate::model::normalized_workspace_id(incoming.workspace_id.as_deref());
+        let saved_ws = self.resolved_workspace_id(saved);
+        match (saved_ws.as_deref(), incoming_ws) {
+            (Some(left), Some(right)) => left == right,
+            _ => true,
+        }
+    }
+
     pub fn sync_activated_account(
         &self,
         environment: &EnvironmentKind,
@@ -1227,8 +1400,9 @@ where
         else {
             return Err(anyhow!("saved account {account_id} not found"));
         };
-        // Only collapse true same-subject duplicates. Email-only matches used to
-        // delete unrelated subjectless rows during activate and silently shrink the roster.
+        // Only collapse true same-subject (and same-workspace) duplicates.
+        // Same-email Business vs Personal workspaces share `subject` and must
+        // never collapse one another.
         let duplicate_positions = index
             .accounts
             .iter()
@@ -1237,6 +1411,7 @@ where
                 *position != account_position
                     && &account.environment == environment
                     && subjects_equal(account.subject.as_deref(), identity.subject.as_deref())
+                    && self.workspace_matches_or_unbounded(account, identity)
             })
             .map(|(position, _)| position)
             .collect::<Vec<_>>();
@@ -1255,6 +1430,19 @@ where
         account.subject = identity.subject.clone();
         account.name = identity.name.clone();
         account.plan_label = identity.plan_label.clone();
+        if let Some(workspace_id) =
+            crate::model::normalized_workspace_id(identity.workspace_id.as_deref())
+        {
+            account.workspace_id = Some(workspace_id.to_owned());
+        }
+        if let Some(workspace_name) = identity
+            .workspace_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            account.workspace_name = Some(workspace_name.to_owned());
+        }
         account.last_activated_at = Some(now);
         account.updated_at = now;
         let updated = account.clone();
@@ -1263,6 +1451,18 @@ where
             let _ = self.secret_store.delete(&duplicate.secret_key);
         }
         Ok(updated)
+    }
+}
+
+fn backup_identity_key(identity: &DisplayIdentity) -> String {
+    let base = identity
+        .subject
+        .as_deref()
+        .map(|subject| format!("subject:{subject}"))
+        .unwrap_or_else(|| format!("email:{}", identity.email.to_ascii_lowercase()));
+    match crate::model::normalized_workspace_id(identity.workspace_id.as_deref()) {
+        Some(ws) => format!("{base}|workspace:{ws}"),
+        None => base,
     }
 }
 
@@ -1279,6 +1479,12 @@ fn backup_identity_matches_snapshot(
             .subject
             .as_ref()
             .is_none_or(|subject| snapshot.subject.as_ref() == Some(subject))
+        && crate::model::normalized_workspace_id(metadata.workspace_id.as_deref()).is_none_or(
+            |workspace| {
+                crate::model::normalized_workspace_id(snapshot.workspace_id.as_deref())
+                    == Some(workspace)
+            },
+        )
 }
 
 #[cfg(test)]
@@ -1312,6 +1518,8 @@ mod tests {
             subject: Some(subject.to_owned()),
             name: Some("Tester".to_owned()),
             plan_label: Some("Pro".to_owned()),
+            workspace_id: None,
+            workspace_name: None,
         }
     }
 
@@ -1348,6 +1556,8 @@ mod tests {
                     subject: None,
                     name: None,
                     plan_label: None,
+                    workspace_id: None,
+                    workspace_name: None,
                 },
                 custom_label: Some("Imported label".to_owned()),
                 snapshot: SnapshotBlob {
@@ -2392,6 +2602,8 @@ mod tests {
             subject: None,
             name: None,
             plan_label: None,
+            workspace_id: None,
+            workspace_name: None,
         };
         let snapshot = SnapshotBlob {
             schema_version: 1,
@@ -2981,6 +3193,8 @@ mod tests {
                     subject: None,
                     name: Some("Tester".to_owned()),
                     plan_label: Some("Pro".to_owned()),
+                    workspace_id: None,
+                    workspace_name: None,
                 },
                 &snapshot,
             )
@@ -3025,6 +3239,8 @@ mod tests {
                     subject: None,
                     name: Some("Tester".to_owned()),
                     plan_label: Some("Pro".to_owned()),
+                    workspace_id: None,
+                    workspace_name: None,
                 },
                 &snapshot,
             )
@@ -3245,5 +3461,114 @@ mod tests {
         assert_eq!(loaded.schema_version, snapshot.schema_version);
         assert_eq!(loaded.files[0].bytes_base64, "legacy-auth");
         assert_eq!(loaded.files[1].bytes_base64, "legacy-cap");
+    }
+
+    fn workspace_snapshot(
+        email: &str,
+        subject: &str,
+        plan: &str,
+        account_id: &str,
+        workspace_name: &str,
+    ) -> SnapshotBlob {
+        use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+        let payload = serde_json::json!({
+            "email": email,
+            "sub": subject,
+            "name": "Tester",
+            "https://api.openai.com/auth": {
+                "chatgpt_plan_type": plan,
+                "chatgpt_account_id": account_id,
+                "organizations": [
+                    {"id": account_id, "title": workspace_name, "is_default": true}
+                ]
+            }
+        });
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
+        let body = URL_SAFE_NO_PAD.encode(payload.to_string());
+        let auth_json = serde_json::json!({
+            "tokens": {
+                "id_token": format!("{header}.{body}."),
+                "access_token": format!("access-{account_id}"),
+                "refresh_token": format!("refresh-{account_id}"),
+                "account_id": account_id
+            }
+        })
+        .to_string();
+        SnapshotBlob {
+            schema_version: 1,
+            files: vec![
+                crate::model::SnapshotFile {
+                    name: "auth.json".to_owned(),
+                    bytes_base64: STANDARD.encode(auth_json),
+                },
+                crate::model::SnapshotFile {
+                    name: "cap_sid".to_owned(),
+                    bytes_base64: STANDARD.encode("sid"),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn saves_exports_and_syncs_multiple_workspaces_for_same_email_without_collapsing() {
+        let temp = tempdir().expect("tempdir");
+        let repo = SnapshotRepository::new(temp.path(), MemorySecretStore::default());
+        let env = EnvironmentKind::Macos;
+
+        let personal_snap = workspace_snapshot(
+            "shared@example.invalid",
+            "sub-shared",
+            "plus",
+            "ws-personal",
+            "Personal",
+        );
+        let personal_id =
+            crate::codex::identity_from_snapshot(&personal_snap).expect("personal identity");
+
+        let business_snap = workspace_snapshot(
+            "shared@example.invalid",
+            "sub-shared",
+            "business",
+            "ws-acme",
+            "Acme Corp",
+        );
+        let business_id =
+            crate::codex::identity_from_snapshot(&business_snap).expect("business identity");
+
+        let (saved_personal, created_personal) = repo
+            .save_snapshot(&env, &personal_id, &personal_snap)
+            .expect("save personal");
+        let (saved_business, created_business) = repo
+            .save_snapshot(&env, &business_id, &business_snap)
+            .expect("save business");
+
+        assert!(created_personal);
+        assert!(created_business);
+        assert_ne!(saved_personal.id, saved_business.id);
+
+        // Activating the business workspace must keep the personal workspace intact.
+        repo.sync_activated_account(&env, saved_business.id, &business_id)
+            .expect("sync business");
+        let after_sync = repo.list_accounts(&env).expect("list after sync");
+        assert_eq!(after_sync.len(), 2);
+
+        // Backup export + import into a fresh repository must preserve both workspaces.
+        let bundle = repo.export_backup(&env).expect("export");
+        assert_eq!(bundle.accounts.len(), 2);
+
+        let dest = tempdir().expect("dest");
+        let dest_repo = SnapshotRepository::new(dest.path(), MemorySecretStore::default());
+        let (imported_created, imported_updated) =
+            dest_repo.import_backup(&env, bundle).expect("import");
+        assert_eq!(imported_created, 2);
+        assert_eq!(imported_updated, 0);
+        let restored = dest_repo.list_accounts(&env).expect("list restored");
+        assert_eq!(restored.len(), 2);
+        assert!(
+            restored
+                .iter()
+                .any(|a| a.workspace_id.as_deref() == Some("ws-acme")
+                    && a.workspace_name.as_deref() == Some("Acme Corp"))
+        );
     }
 }

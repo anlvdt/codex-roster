@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hasher};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -66,14 +66,19 @@ pub fn summarize_session_tokens(
     now: OffsetDateTime,
 ) -> Result<TokenUsageSummaryOutput> {
     let mut files = Vec::new();
-    collect_session_files(sessions_dir, &mut files)?;
+    let mut visited_dirs = HashSet::new();
+    collect_session_files(sessions_dir, &mut files, &mut visited_dirs)?;
     let codex_root = sessions_dir.parent().unwrap_or(sessions_dir);
-    collect_session_files(&codex_root.join("archived_sessions"), &mut files)?;
+    collect_session_files(
+        &codex_root.join("archived_sessions"),
+        &mut files,
+        &mut visited_dirs,
+    )?;
 
     let offset = now.offset();
     let cache_path = codex_root.join(CACHE_FILE_NAME);
-    let mut cache = load_cache(&cache_path, offset.whole_seconds());
-    let mut active_keys = std::collections::HashSet::new();
+    let (mut cache, mut cache_dirty) = load_cache(&cache_path, offset.whole_seconds());
+    let mut active_keys = HashSet::new();
     let today = now.date();
     let mut by_day = BTreeMap::new();
     let mut usage = CachedTokenUsage::default();
@@ -91,9 +96,17 @@ pub fn summarize_session_tokens(
             .into_owned();
         active_keys.insert(key.clone());
         let previous = cache.files.remove(&key).unwrap_or_default();
-        let mut current = refresh_cached_session(file, offset, previous)?;
+        let (mut current, file_updated) = refresh_cached_session(file, offset, previous)?;
+        if file_updated {
+            cache_dirty = true;
+        }
         if current.cursor > 0 && !current.is_subagent && current.parent_thread_id.is_none() {
+            let prev_subagent = current.is_subagent;
+            let prev_parent = current.parent_thread_id.clone();
             check_session_meta_first_line(file, &mut current);
+            if current.is_subagent != prev_subagent || current.parent_thread_id != prev_parent {
+                cache_dirty = true;
+            }
         }
         if current.is_subagent {
             subagent_sessions += 1;
@@ -113,8 +126,14 @@ pub fn summarize_session_tokens(
         merge_cached_breakdowns(&current.by_project, &mut by_project);
         cache.files.insert(key, current);
     }
+    let prev_len = cache.files.len();
     cache.files.retain(|key, _| active_keys.contains(key));
-    save_cache(&cache_path, &cache);
+    if cache.files.len() != prev_len {
+        cache_dirty = true;
+    }
+    if cache_dirty {
+        save_cache(&cache_path, &cache);
+    }
 
     let tokens_since = |days: i64| {
         by_day
@@ -185,7 +204,7 @@ pub fn summarize_session_tokens(
     })
 }
 
-fn load_cache(path: &Path, utc_offset_seconds: i32) -> TokenUsageCache {
+fn load_cache(path: &Path, utc_offset_seconds: i32) -> (TokenUsageCache, bool) {
     let cache = fs::read(path)
         .ok()
         .and_then(|data| serde_json::from_slice::<TokenUsageCache>(&data).ok());
@@ -193,13 +212,16 @@ fn load_cache(path: &Path, utc_offset_seconds: i32) -> TokenUsageCache {
         Some(cache)
             if cache.version == CACHE_VERSION && cache.utc_offset_seconds == utc_offset_seconds =>
         {
-            cache
+            (cache, false)
         }
-        _ => TokenUsageCache {
-            version: CACHE_VERSION,
-            utc_offset_seconds,
-            files: HashMap::new(),
-        },
+        _ => (
+            TokenUsageCache {
+                version: CACHE_VERSION,
+                utc_offset_seconds,
+                files: HashMap::new(),
+            },
+            true,
+        ),
     }
 }
 
@@ -207,24 +229,26 @@ fn save_cache(path: &Path, cache: &TokenUsageCache) {
     let Ok(data) = serde_json::to_vec(cache) else {
         return;
     };
-    let temporary = path.with_extension("tmp");
-    let result = (|| -> std::io::Result<()> {
-        let mut file = File::create(&temporary)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(&data)?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temporary);
-    }
+    let _ = crate::file_store::atomic_write(path, &data, 0o600);
 }
 
-fn collect_session_files(directory: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+fn collect_session_files(
+    directory: &Path,
+    files: &mut Vec<PathBuf>,
+    visited_dirs: &mut HashSet<PathBuf>,
+) -> Result<()> {
+    let canonical = match fs::canonicalize(directory) {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to inspect {}", directory.display()));
+        }
+    };
+    if !visited_dirs.insert(canonical) {
+        return Ok(());
+    }
+
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -234,18 +258,19 @@ fn collect_session_files(directory: &Path, files: &mut Vec<PathBuf>) -> Result<(
     };
     for entry in entries {
         let entry = entry.with_context(|| format!("failed to read {}", directory.display()))?;
-        let file_type = entry
-            .file_type()
-            .with_context(|| format!("failed to inspect {}", entry.path().display()))?;
-        if file_type.is_dir() {
-            collect_session_files(&entry.path(), files)?;
-        } else if file_type.is_file()
+        let path = entry.path();
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_session_files(&path, files, visited_dirs)?;
+        } else if meta.is_file()
             && entry
                 .file_name()
                 .to_str()
                 .is_some_and(|name| name.starts_with("rollout") && name.ends_with(".jsonl"))
         {
-            files.push(entry.path());
+            files.push(path);
         }
     }
     Ok(())
@@ -255,7 +280,7 @@ fn refresh_cached_session(
     file: &Path,
     offset: time::UtcOffset,
     mut cached: CachedSession,
-) -> Result<CachedSession> {
+) -> Result<(CachedSession, bool)> {
     let metadata = fs::metadata(file)
         .with_context(|| format!("failed to inspect session {}", file.display()))?;
     let length = metadata.len();
@@ -266,7 +291,7 @@ fn refresh_cached_session(
         .map(|duration| duration.as_nanos())
         .unwrap_or_default();
     if cached.length == length && cached.modified_nanos == modified_nanos {
-        return Ok(cached);
+        return Ok((cached, false));
     }
     let prefix_changed = cached.prefix_length > 0
         && file_prefix_hash(file, cached.prefix_length)? != cached.prefix_hash;
@@ -372,7 +397,7 @@ fn refresh_cached_session(
     cached.modified_nanos = modified_nanos;
     cached.prefix_length = length.min(4_096);
     cached.prefix_hash = file_prefix_hash(file, cached.prefix_length)?;
-    Ok(cached)
+    Ok((cached, true))
 }
 
 fn file_prefix_hash(file: &Path, length: u64) -> Result<u64> {
@@ -686,6 +711,7 @@ fn estimate_cost_usd(usage: &CachedTokenUsage, model: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn appended_tokens_keep_latest_model_and_project_after_metadata_rescan() {
@@ -747,7 +773,8 @@ mod tests {
             },
         );
         fs::write(&cache_path, serde_json::to_vec(&old).expect("cache JSON")).expect("cache");
-        let current = load_cache(&cache_path, 0);
+        let (current, dirty) = load_cache(&cache_path, 0);
+        assert!(dirty);
         assert_eq!(current.version, CACHE_VERSION);
         assert!(current.files.is_empty());
     }
@@ -1010,5 +1037,63 @@ mod tests {
         assert!(summary.estimated_cost_usd > 0.0);
         assert!(summary.today_cost_usd > 0.0);
         assert_eq!(summary.daily.len(), 7);
+    }
+
+    #[test]
+    fn skips_rewriting_cache_when_session_files_are_unchanged() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let sessions = temp.path().join("sessions/2026/08/30");
+        fs::create_dir_all(&sessions).expect("sessions");
+        fs::write(
+            sessions.join("rollout-unchanged.jsonl"),
+            "{\"timestamp\":\"2026-08-30T01:00:00Z\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"total_tokens\":100},\"total_token_usage\":{\"total_tokens\":100}}}}\n",
+        )
+        .expect("rollout");
+        let now = OffsetDateTime::parse("2026-08-30T10:00:00Z", &Rfc3339).expect("now");
+
+        let first = summarize_session_tokens(&temp.path().join("sessions"), now).expect("first");
+        assert_eq!(first.all_time, 100);
+        let cache_path = temp.path().join(CACHE_FILE_NAME);
+        let past =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let cache_file = fs::File::options()
+            .write(true)
+            .open(&cache_path)
+            .expect("open cache");
+        cache_file.set_modified(past).expect("set_modified");
+        drop(cache_file);
+
+        let second = summarize_session_tokens(&temp.path().join("sessions"), now).expect("second");
+        assert_eq!(second.all_time, 100);
+        let after_mtime = fs::metadata(&cache_path)
+            .expect("meta")
+            .modified()
+            .expect("mtime");
+        assert_eq!(after_mtime, past);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follows_symlinked_session_dirs_and_breaks_cycles() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let external = temp.path().join("external");
+        let sessions = temp.path().join("sessions");
+        fs::create_dir_all(&external).expect("external");
+        fs::create_dir_all(&sessions).expect("sessions");
+        fs::write(
+            external.join("rollout-linked.jsonl"),
+            "{\"timestamp\":\"2026-08-30T01:00:00Z\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"total_tokens\":250},\"total_token_usage\":{\"total_tokens\":250}}}}\n",
+        )
+        .expect("linked rollout");
+
+        symlink(&external, sessions.join("linked")).expect("symlink dir");
+        symlink(&sessions, external.join("cycle")).expect("symlink cycle");
+
+        let now = OffsetDateTime::parse("2026-08-30T10:00:00Z", &Rfc3339).expect("now");
+        let summary = summarize_session_tokens(&sessions, now).expect("summary");
+        assert_eq!(summary.all_time, 250);
+        assert_eq!(summary.sessions_scanned, 1);
     }
 }

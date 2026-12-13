@@ -42,7 +42,19 @@ import Testing
 @Test func resumeMatcherExcludesSendStopAndUnrelatedControls() {
     #expect(CodexResumePolicy.isResumeLabel("Resume"))
     #expect(CodexResumePolicy.isResumeLabel("Tiếp tục"))
-    for label in ["Send", "Stop", "Resume session settings", "Play music", "Run now", ""] {
+    #expect(CodexResumePolicy.isResumeLabel("Run now"))
+    #expect(CodexResumePolicy.isResumeLabel("Play"))
+    for label in ["Send", "Stop", "Resume session settings", "Play music", ""] {
         #expect(!CodexResumePolicy.isResumeLabel(label))
     }
+}
+
+@Test func legacyContinuationWithoutMarkerStillOwned() {
+    let id = "thread-legacy"
+    let legacy = CodexResumePolicy.continuation
+    let marked = CodexResumePolicy.message(id)
+    #expect(CodexResumePolicy.classifyPayloadTexts([legacy], threadID: id) == .owned)
+    #expect(CodexResumePolicy.classifyPayloadTexts([legacy, legacy], threadID: id) == .owned)
+    #expect(CodexResumePolicy.classifyPayloadTexts([marked], threadID: id) == .owned)
+    #expect(CodexResumePolicy.classifyPayloadTexts([legacy, "user draft"], threadID: id) == .blocked)
 }

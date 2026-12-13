@@ -91,8 +91,8 @@ struct AutomationSettingsView: View {
                     )
                     .disabled(store.isBusyForActions)
                     Text(language.text(
-                        "Sau khi tự chuyển tài khoản hoặc quota phục hồi: chỉ tiếp tục cuộc hội thoại có lỗi usage-limit đã xác nhận trong ~6 giờ. Bỏ qua phiên đang chạy, đã hoàn tất hoặc dừng thủ công. Mở lại Roster bình thường không tự gửi tin. Nếu hàng đợi đang tạm dừng, dùng Resume trong Codex; Roster chỉ tự nhấn khi xác định được đúng thread và có quyền Accessibility.",
-                        "After auto-switch or quota recovery: continue only confirmed usage-limit conversations within ~6 hours. Skip running, completed and manually stopped sessions. An ordinary Roster relaunch does not send messages. Use native Resume for a paused queue; Roster presses it only for a verified thread with Accessibility available."
+                        "Sau khi tự chuyển tài khoản hoặc quota phục hồi: tiếp tục cuộc hội thoại bị usage-limit / interrupt trong ~6 giờ (kể cả turn đang chạy lúc đổi account). Roster gọi `codex queue --resume`, rồi bấm Resume trên Desktop khi daemon không lấy được writer. Cần quyền Accessibility (mỗi lần rebuild app có thể phải cấp lại trong System Settings › Privacy › Accessibility). Nếu chưa cấp, bấm Resume trong Codex.",
+                        "After auto-switch or quota recovery: continue usage-limit / interrupt conversations within ~6 hours (including in-flight turns aborted by the switch). Roster runs `codex queue --resume`, then presses Desktop Resume when the daemon cannot take the writer. Accessibility is required (re-grant after app rebuilds in System Settings › Privacy › Accessibility). Until then, press Resume in Codex."
                     ))
                     .font(RosterSecondaryChrome.caption)
                     .foregroundStyle(.secondary)

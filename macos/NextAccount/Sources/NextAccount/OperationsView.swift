@@ -254,17 +254,7 @@ struct OperationsView: View {
         case .allAccountsExhausted:
             language.text("Tất cả tài khoản hết quota — đang chờ phục hồi", "All accounts exhausted — waiting for recovery")
         case .bankedResetAvailable(let account, let count, let isActive):
-            if isActive {
-                language.text(
-                    "\(account) còn \(count) banked reset (đang active)",
-                    "\(account) has \(count) banked reset (currently active)"
-                )
-            } else {
-                language.text(
-                    "\(account) còn \(count) banked reset chưa redeem",
-                    "\(account) has \(count) unredeemed banked reset"
-                )
-            }
+            bankedResetDetail(account: account, count: count, isActive: isActive)
         case .closingDesktop:
             language.text("Đang đóng ChatGPT/Codex…", "Closing ChatGPT/Codex…")
         case .switchingAccount:
@@ -281,6 +271,43 @@ struct OperationsView: View {
             language.text("Lần kiểm tra gần nhất thất bại", "Last check failed")
         case .generationInProgress:
             language.text("Chờ Codex hết tạo phản hồi", "Waiting for Codex generation to finish")
+        }
+    }
+
+    private func bankedResetDetail(account: String, count: Int, isActive: Bool) -> String {
+        let matched = store.accounts.first {
+            $0.displayName == account || $0.email == account
+        }
+        let advice = RedeemResetAdvice.evaluate(
+            fiveHour: matched?.usage?.fiveHour,
+            weekly: matched?.usage?.weekly,
+            banked: matched?.usage?.bankedResets
+        )
+        let base: String
+        if isActive {
+            base = language.text(
+                "\(account) còn \(count) banked reset (đang active)",
+                "\(account) has \(count) banked reset (currently active)"
+            )
+        } else {
+            base = language.text(
+                "\(account) còn \(count) banked reset chưa redeem",
+                "\(account) has \(count) unredeemed banked reset"
+            )
+        }
+        switch advice {
+        case .waitForNatural:
+            return base + " · " + language.text(
+                "nên chờ reset tự nhiên nếu còn ≤2 giờ",
+                "prefer waiting if natural reset is ≤2h away"
+            )
+        case .redeemBeforeExpiry:
+            return base + " · " + language.text(
+                "nên redeem trước khi hết hạn",
+                "redeem before expiry"
+            )
+        case .redeemNow:
+            return base
         }
     }
 }

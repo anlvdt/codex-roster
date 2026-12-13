@@ -554,7 +554,7 @@ struct PrismQuickSwitchDeck: View {
                         "Hết quota thì chuyển sang tài khoản còn dùng được và mở lại ChatGPT Desktop",
                         "When quota runs out, switch to a usable account and relaunch ChatGPT Desktop"
                     ),
-                    set: store.setAutoSwitchWhenExhausted
+                    set: { store.setAutoSwitchWhenExhausted($0) }
                 )
                 .disabled(store.isBusyForActions || store.isCheckingAutoSwitch)
                 automationToggle(
@@ -563,7 +563,7 @@ struct PrismQuickSwitchDeck: View {
                         "Sau khi chuyển tài khoản hoặc có lại quota: tiếp tục các phiên bị dừng vì hết quota trong khoảng 6 giờ",
                         "After switching or quota recovery: continue sessions stopped by the usage limit within about 6 hours"
                     ),
-                    set: store.setAutoResumeSession
+                    set: { store.setAutoResumeSession($0) }
                 )
                 .disabled(store.isBusyForActions)
                 Spacer(minLength: 0)
@@ -600,7 +600,8 @@ struct PrismQuickSwitchDeck: View {
         _ title: String, isOn: Bool, help: String, set: @escaping @MainActor @Sendable (Bool) -> Void
     ) -> some View {
         HStack(spacing: 6) {
-            Toggle("", isOn: Binding(get: { isOn }, set: set))
+            // Wrapped in a closure: Swift 6.3 crashes converting the stored function itself.
+            Toggle("", isOn: Binding(get: { isOn }, set: { set($0) }))
                 .toggleStyle(PrismGreenSwitchToggleStyle(onColor: TimelinePalette.quota))
                 .labelsHidden()
                 .accessibilityLabel(title)
@@ -646,7 +647,7 @@ struct PrismQuickSwitchDeck: View {
             }
             .pickerStyle(.menu)
             Picker(language.text("Sắp xếp", "Sort by"), selection: Binding(
-                get: { store.accountSortMode }, set: store.setAccountSortMode
+                get: { store.accountSortMode }, set: { store.setAccountSortMode($0) }
             )) {
                 ForEach(AccountSortMode.allCases) { Text($0.title(in: language.language)).tag($0) }
             }

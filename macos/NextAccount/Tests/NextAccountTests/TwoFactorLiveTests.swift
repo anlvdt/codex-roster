@@ -33,10 +33,19 @@ import Testing
     #expect(!OpenAILoginCredentials(email: "user", password: "secret", twoFactor: "").isReadyToStart)
     #expect(!OpenAILoginCredentials(email: "user@example.com", password: "", twoFactor: "").isReadyToStart)
     #expect(OpenAILoginCredentials(email: "user@example.com", password: "secret", twoFactor: "").isReadyToStart)
+    #expect(!OpenAILoginCredentials(email: "p@ssword_no_dot", password: "secret", twoFactor: "").isReadyToStart)
+    #expect(!OpenAILoginCredentials(email: "y!&fa8w6eO*Jy@&%", password: "secret", twoFactor: "").isReadyToStart)
     #expect(OpenAILoginCredentials(
         email: "user@example.com",
         password: "secret",
-        twoFactor: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+        twoFactor: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        phoneCdkURL: "https://phone.cdkfast.com/cdk/TESTCODE1"
+    ).isReadyToStart)
+    #expect(!OpenAILoginCredentials(
+        email: "user@example.com",
+        password: "secret",
+        twoFactor: "",
+        phoneCdkURL: "javascript:alert(1)"
     ).isReadyToStart)
     #expect(!OpenAILoginCredentials(email: "user@example.com", password: "secret", twoFactor: "??").isReadyToStart)
 }
@@ -95,4 +104,39 @@ import Testing
     #expect(!js.contains("input[id*=code i]"))
     // TOTP is only filled on authenticator pages, never blindly into one-time-code.
     #expect(js.contains("if (c.otp && authenticatorPage)"))
+    // Submit throttle, combined email+password form support, and CAPTCHA challenge guard.
+    #expect(js.contains("__codexRosterFillState"))
+    #expect(js.contains("email+password"))
+    #expect(js.contains("manual-challenge"))
+    // Workspace picker pause and email-OTP handling when otp secret is empty.
+    #expect(js.contains("workspace-picker"))
+    #expect(js.contains("if (c.otp && authenticatorChoice"))
+    #expect(js.contains("if (c.otp && deliveredOtpPage"))
+    #expect(js.contains("email-otp"))
+}
+
+@MainActor
+@Test func chromeArgumentsOmitRemoteDebuggingWhenManualOrGoogleLogin() {
+    let profile = URL(fileURLWithPath: "/tmp/codex-roster-test-profile")
+    let url = "https://auth.openai.com/oauth/authorize"
+
+    let cleanArgs = ChromePrivateLoginSession.chromeArguments(
+        profileDirectory: profile,
+        debugPort: nil,
+        url: url
+    )
+    #expect(cleanArgs.contains("--incognito"))
+    #expect(!cleanArgs.contains(where: { $0.contains("--remote-debugging-port") }))
+    #expect(!cleanArgs.contains(where: { $0.contains("--remote-allow-origins") }))
+    #expect(!cleanArgs.contains("--disable-extensions"))
+    #expect(cleanArgs.last == url)
+
+    let autoArgs = ChromePrivateLoginSession.chromeArguments(
+        profileDirectory: profile,
+        debugPort: 9222,
+        url: url
+    )
+    #expect(autoArgs.contains("--remote-debugging-port=9222"))
+    #expect(autoArgs.contains("--remote-allow-origins=http://127.0.0.1:9222"))
+    #expect(autoArgs.last == url)
 }

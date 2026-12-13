@@ -1,6 +1,6 @@
 # Codex Roster
 
-Codex Roster manages Codex accounts, quota and session continuity from the macOS menu bar/notch. Existing storage, Keychain and CLI identifiers are retained.
+Codex Roster manages Codex accounts, quota and session continuity from the macOS menu bar. Existing storage, Keychain and CLI identifiers are retained.
 
 Native macOS account roster, quota monitor, and safe switcher for OpenAI / Codex.
 
@@ -17,13 +17,13 @@ Native macOS account roster, quota monitor, and safe switcher for OpenAI / Codex
 ### What it does
 
 - Save, label, archive, restore, and safely switch OpenAI / Codex account snapshots.
-- Show the active account's quota in the MacBook notch and account quota/reset state in the sidebar.
-- Add accounts in an isolated Chrome Incognito tab: enter email, password, and a 2fa.live secret on the Add account sheet. Those values stay in memory for that login only and are not written to the roster.
+- Show the active account's quota directly in the macOS menu bar (`5h & Weekly %`, `Primary %`, or icon-only) with a popover switchboard (`⌃⌥R` to toggle, right-click for quick menu, Light & Dark Mode adaptive) and time-progress pace markers on quota bars.
+- **Bulk Smart-Paste & Single Add** in isolated Chrome Incognito tabs: paste raw multi-account text drops containing numbered sections (`Tài khoản 1..N`), `phone.cdkfast.com` links, and `email|password|2fa.live` lines to automatically parse Email, Password, TOTP secret, and Phone CDK links, then enroll accounts sequentially without touching your live session. Credentials stay in memory only and are never written to the roster.
 - **Add account** offers an explicit choice at add time:
   - **Add only · don’t switch** — signs in under an isolated `CODEX_HOME` via a fresh Chrome private tab, imports `auth.json` into the roster, and leaves live `~/.codex` / ChatGPT Desktop on the current account (no Desktop quit, no web-session clear, no activate, no auto-resume of the new row).
   - **Add & switch** — backs up the live session, runs `codex login` against `~/.codex` in a fresh Chrome private tab (may quit Desktop only when login ports 1455/1457 are busy), and leaves the new credential as the live session.
 - Close and relaunch ChatGPT/Codex Desktop after a confirmed account switch.
-- Refresh local Codex token statistics, public OpenAI Status, and the public [Codex Reset outlook](https://codex-resets.com/) (with forecast probabilities from [codex-reset.com](https://codex-reset.com/)).
+- Refresh local Codex token statistics, public OpenAI Status, and the public [Codex Reset outlook](https://codex-resets.com/).
 - Sync usage to [VibeCafe](https://vibecafe.ai/) via the optional [`@vibe-cafe/vibe-usage`](https://github.com/vibe-cafe/vibe-usage) collector; its token and estimated-cost statistics remain separate from OpenAI quota/banked-reset credits.
 - When VibeCafe is configured, Roster automatically syncs every 30 minutes and shows the official 7-day API totals (tokens, estimated cost, sessions, and active time) in Status. The collector is fetched through `npx` from a pinned version (`@vibe-cafe/vibe-usage@0.13.2`); set `CODEX_ROSTER_VIBE_USAGE_BIN` to an absolute path of a pre-installed collector to avoid the runtime download entirely.
 - Offer Vietnamese and English; the UI follows the Mac language by default, with an explicit Tiếng Việt / English switch.
@@ -48,7 +48,7 @@ The Overview groups every account into one of five states and leads with the sin
 | **Resting** | Out of quota, waiting to reset. Still switchable when it holds a banked reset to redeem in Codex. |
 | **Archived** | Set aside and excluded from auto-switch. |
 
-The sidebar signals, the Overview banner, and the account board all read from the same state, so they can never disagree. Accounts can be sorted by ChatGPT plan (Pro → Plus → Free), remaining quota, display name, or email. The notch panel shows quick-switch candidates using the same sort order.
+The sidebar signals, the Overview banner, and the account board all read from the same state, so they can never disagree. Accounts can be sorted by remaining quota, ChatGPT plan (Pro → Plus → Free), soonest reset, display name, or email. The menu-bar popover shows quick-switch candidates using the same sort order.
 
 ### Backup and recovery
 
@@ -86,7 +86,7 @@ Never share a snapshot file, password, browser cookie, access token, or refresh 
 
 Download the latest macOS ZIP from [Releases](https://github.com/anlvdt/codex-roster/releases), unzip it, and move **CodexRoster.app** to Applications. macOS may require you to approve the first launch because the application is independently distributed.
 
-The notch panel checks stable GitHub Releases at launch and every six hours. When an update is available, select **Update** there; the ZIP's GitHub SHA-256 digest is verified before the app replaces itself and reopens.
+The menu-bar app checks stable GitHub Releases at launch and every six hours. When an update is available, open the `⋯` menu in the popover and select **Install**; the ZIP's GitHub SHA-256 digest is verified before the app replaces itself and reopens.
 
 Build locally:
 
@@ -139,7 +139,7 @@ codex-roster schema [COMMAND] [--json]
 
 ### Privacy, status, and credits
 
-Saved account data remains on this Mac. OpenAI Status and Codex Reset outlook requests (codex-resets.com / codex-reset.com) never include account credentials, identifiers, saved sessions, or quota data. The reset outlook mirrors the public schedule/status feed (codex-resets.com) and is advisory, not a statistical probability. Authenticated per-account quota returned by Codex remains the source of truth. Read [OpenAI's current ChatGPT and Codex pricing documentation](https://learn.chatgpt.com/docs/pricing) for plan and usage policy.
+Saved account data remains on this Mac. OpenAI Status and Codex Reset outlook requests (`codex-resets.com`) never include account credentials, identifiers, saved sessions, or quota data. The reset outlook mirrors the public schedule/status feed (`codex-resets.com`) and is advisory, not a statistical probability. Authenticated per-account quota returned by Codex remains the source of truth. Read [OpenAI's current ChatGPT and Codex pricing documentation](https://learn.chatgpt.com/docs/pricing) for plan and usage policy.
 
 Codex Roster is MIT licensed. It is maintained by [LE AN (@anlvdt)](https://github.com/anlvdt). See [AUTHORS.md](AUTHORS.md) and [CREDITS.md](CREDITS.md) for original-foundation, research, and license attribution.
 
@@ -150,23 +150,24 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 swift build --package-path macos/NextAccount
+swift test --package-path macos/NextAccount
 bash scripts/build-macos-app.sh
 ```
 
-`swift test` needs a full Xcode toolchain; with Command Line Tools only it fails with `no such module 'Testing'`. CI runs the Swift suite on `macos-latest`.
+`swift test` requires Xcode installed (with Command Line Tools only, it fails with `no such module 'Testing'`). CI also runs the Swift suite on `macos-latest`.
 
 ## Tiếng Việt
 
 ### Ứng dụng làm gì
 
 - Lưu, đặt tên, lưu trữ, khôi phục và chuyển an toàn các phiên tài khoản OpenAI / Codex.
-- Hiển thị quota tài khoản đang dùng tại notch MacBook; hiển thị quota và thời điểm reset ở sidebar.
-- Thêm tài khoản trên tab Chrome riêng tư: nhập email, mật khẩu và secret 2fa.live ngay trên sheet. Các giá trị này chỉ nằm trong bộ nhớ cho lần đăng nhập đó, không ghi vào roster.
+- Hiển thị quota tài khoản đang dùng ngay trên thanh menu macOS (`5h & Tuần %`, `Chỉ %`, hoặc chỉ biểu tượng) kèm popover chuyển nhanh (`⌃⌥R` để bật/tắt, chuột phải để mở menu nhanh, tự thích ứng Light/Dark Mode) và vạch đánh dấu tiến độ thời gian trên thanh quota.
+- **Thêm nhiều tài khoản thông minh & thêm lẻ** qua tab Chrome riêng tư cô lập: dán nguyên đoạn thông tin tài khoản (`Tài khoản 1..N`, link `phone.cdkfast.com`, `email|password|2fa.live`) để tự phân tích tách Email, Mật khẩu, mã 2fa.live và Phone CDK rồi tự động thêm tuần tự mà không chạm vào phiên đang dùng. Các thông tin này chỉ giữ trong bộ nhớ lúc đăng nhập, không ghi vào roster.
 - **Thêm tài khoản** hỏi rõ lựa chọn lúc thêm:
   - **Chỉ thêm · không đổi phiên** — đăng nhập vào `CODEX_HOME` tạm qua tab Chrome riêng tư, import `auth.json` vào roster, giữ nguyên `~/.codex` / ChatGPT Desktop trên tài khoản hiện tại (không tắt Desktop, không xóa web session, không kích hoạt / auto-resume hàng mới).
   - **Thêm & chuyển** — sao lưu phiên live, `codex login` vào `~/.codex` trên tab Chrome riêng tư (có thể đóng Desktop nếu cổng 1455/1457 bận), để credential mới làm phiên đang dùng.
 - Đóng rồi mở lại ChatGPT/Codex Desktop sau khi bạn xác nhận chuyển tài khoản.
-- Theo dõi token Codex cục bộ, trạng thái công khai OpenAI và [Codex Reset outlook](https://codex-resets.com/) (xác suất forecast từ [codex-reset.com](https://codex-reset.com/)).
+- Theo dõi token Codex cục bộ, trạng thái công khai OpenAI và [Codex Reset outlook](https://codex-resets.com/).
 - Nếu đã cấu hình VibeCafe qua collector tùy chọn [`@vibe-cafe/vibe-usage`](https://github.com/vibe-cafe/vibe-usage) (tải qua `npx` với phiên bản ghim `@vibe-cafe/vibe-usage@0.13.2`; đặt `CODEX_ROSTER_VIBE_USAGE_BIN` tới binary có sẵn để không phải tải lúc chạy), Roster tự đồng bộ mỗi 30 phút và hiển thị thống kê API chính thức trong Status: token, chi phí ước tính, số phiên và thời gian hoạt động trong 7 ngày; các thống kê này tách biệt với quota/banked reset credit của OpenAI.
 - Hỗ trợ Tiếng Việt và English; mặc định là Tiếng Việt.
 
@@ -190,7 +191,7 @@ Màn hình Tổng quan chia mọi tài khoản vào một trong năm trạng th�
 | **Đang nghỉ** | Hết quota, đang chờ đặt lại. Vẫn chuyển được nếu còn banked reset để redeem trong Codex. |
 | **Đã lưu trữ** | Đã cất đi, không tham gia tự động chuyển. |
 
-Tín hiệu ở sidebar, thanh gợi ý và bảng trạng thái đều đọc từ cùng một nguồn nên không thể lệch nhau. Tài khoản có thể sắp xếp theo gói ChatGPT (Pro → Plus → Free), quota còn lại, tên hiển thị hoặc email. Bảng notch hiển thị các ứng viên chuyển nhanh theo cùng thứ tự sắp xếp.
+Tín hiệu ở sidebar, thanh gợi ý và bảng trạng thái đều đọc từ cùng một nguồn nên không thể lệch nhau. Tài khoản có thể sắp xếp theo quota còn lại, gói ChatGPT (Pro → Plus → Free), reset sớm nhất, tên hiển thị hoặc email. Popover trên thanh menu hiển thị các ứng viên chuyển nhanh theo cùng thứ tự sắp xếp.
 
 ### Sao lưu và khôi phục
 
@@ -228,7 +229,7 @@ Không gửi file snapshot, mật khẩu backup, cookie trình duyệt, access t
 
 Tải ZIP macOS mới nhất từ [Releases](https://github.com/anlvdt/codex-roster/releases), giải nén rồi kéo **CodexRoster.app** vào Applications. Lần mở đầu, macOS có thể yêu cầu bạn cho phép vì ứng dụng được phát hành độc lập.
 
-Bảng notch tự kiểm tra GitHub Releases ổn định khi khởi động và mỗi sáu giờ. Khi có bản mới, chọn **Cập nhật** tại đó; ứng dụng xác thực SHA-256 do GitHub công bố trước khi tự thay thế và mở lại.
+Ứng dụng trên thanh menu tự kiểm tra GitHub Releases ổn định khi khởi động và mỗi sáu giờ. Khi có bản mới, mở menu `⋯` trong popover và chọn **Cài bản …**; ứng dụng xác thực SHA-256 do GitHub công bố trước khi tự thay thế và mở lại.
 
 Tự build:
 
@@ -247,6 +248,6 @@ App đi kèm `codex-roster` để quản lý tài khoản Codex. Các lệnh `st
 
 ### Riêng tư, trạng thái và ghi nhận
 
-Dữ liệu tài khoản lưu trên máy Mac. Kiểm tra OpenAI Status và Codex Reset outlook (codex-resets.com / codex-reset.com) không gửi credential, định danh tài khoản, phiên đã lưu hay dữ liệu quota. Bảng reset outlook phản ánh lịch/trạng thái công khai từ codex-resets.com, chỉ là tín hiệu tham khảo và không phải xác suất thống kê; quota có xác thực do Codex trả về cho từng tài khoản vẫn là nguồn xác nhận cuối cùng. Xem [tài liệu pricing và usage chính thức của ChatGPT/Codex](https://learn.chatgpt.com/docs/pricing) để biết chính sách gói và quota mới nhất.
+Dữ liệu tài khoản lưu trên máy Mac. Kiểm tra OpenAI Status và Codex Reset outlook (`codex-resets.com`) không gửi credential, định danh tài khoản, phiên đã lưu hay dữ liệu quota. Bảng reset outlook phản ánh lịch/trạng thái công khai từ `codex-resets.com`, chỉ là tín hiệu tham khảo và không phải xác suất thống kê; quota có xác thực do Codex trả về cho từng tài khoản vẫn là nguồn xác nhận cuối cùng. Xem [tài liệu pricing và usage chính thức của ChatGPT/Codex](https://learn.chatgpt.com/docs/pricing) để biết chính sách gói và quota mới nhất.
 
 Codex Roster dùng giấy phép MIT, được duy trì bởi [LE AN (@anlvdt)](https://github.com/anlvdt). Xem [AUTHORS.md](AUTHORS.md) và [CREDITS.md](CREDITS.md) để biết ghi nhận tác giả, nguồn tham khảo và ranh giới giấy phép.

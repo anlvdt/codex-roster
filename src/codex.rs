@@ -1314,6 +1314,8 @@ mod tests {
             subject: None,
             name: bundle.identity.name.clone(),
             plan_label: bundle.identity.plan_label.clone(),
+            workspace_id: None,
+            workspace_name: None,
         };
         restore_snapshot(&env, &bundle.snapshot, &expected, false)?;
         Ok(())
@@ -1422,8 +1424,7 @@ mod tests {
         let expected = DisplayIdentity {
             email: "before@example.com".to_owned(),
             subject: Some("sub-before".to_owned()),
-            name: None,
-            plan_label: None,
+            ..Default::default()
         };
 
         restore_snapshot(&env, &snapshot, &expected, false).expect_err("identity mismatch");
@@ -1476,6 +1477,7 @@ mod tests {
             subject: Some("sub-2".to_owned()),
             name: Some("Tester".to_owned()),
             plan_label: Some("Plus".to_owned()),
+            ..Default::default()
         };
         let expected_snapshot = read_live_auth_bundle(&env)?.snapshot;
         let auth_path = codex_root.join("auth.json");
@@ -1521,6 +1523,7 @@ mod tests {
             subject: Some("sub-2".to_owned()),
             name: Some("Tester".to_owned()),
             plan_label: Some("Plus".to_owned()),
+            ..Default::default()
         };
         let expected_snapshot = read_live_auth_bundle(&env)?.snapshot;
         let cap_sid_path = codex_root.join("cap_sid");

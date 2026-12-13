@@ -172,6 +172,8 @@ fn identity_from_bundle_parts(
         subject,
         name,
         plan_label,
+        workspace_id: None,
+        workspace_name: None,
     })
 }
 
@@ -830,6 +832,8 @@ impl ProviderAdapter for ClaudeAdapter {
                 subject: None,
                 name: None,
                 plan_label: None,
+                workspace_id: None,
+                workspace_name: None,
             }),
             snapshot: SnapshotBlob {
                 schema_version: SNAPSHOT_SCHEMA_VERSION,

@@ -30,7 +30,7 @@ extension Notification.Name {
     static let showReloginAccount = Notification.Name("codexRoster.showReloginAccount")
     static let exportBackup = Notification.Name("codexRoster.exportBackup")
     static let importBackup = Notification.Name("codexRoster.importBackup")
-    static let toggleNotchPanel = Notification.Name("codexRoster.toggleNotchPanel")
+    static let toggleMenuBarPopover = Notification.Name("codexRoster.toggleMenuBarPopover")
     static let editAccount = Notification.Name("codexRoster.editAccount")
 }
 
@@ -70,10 +70,23 @@ struct ReloginPresentationQueue {
 @MainActor
 private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var showDashboardObserver: NSObjectProtocol?
-    private var statusItem: NSStatusItem?
+    private var menuBarController: MenuBarPopoverController?
+    private var windowManager: RosterWindowManager?
+    private var pendingDependencies: (AccountStore, LanguageStore, GitHubUpdater)?
+
+    func configure(store: AccountStore, language: LanguageStore, updater: GitHubUpdater) {
+        if menuBarController != nil { return }
+        pendingDependencies = (store, language, updater)
+        if NSApp.isRunning || isLaunched {
+            setupControllerIfNeeded()
+        }
+    }
+
+    private var isLaunched = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        installStatusItem()
+        isLaunched = true
+        setupControllerIfNeeded()
         showDashboardObserver = DistributedNotificationCenter.default().addObserver(
             forName: .requestShowDashboard,
             object: nil,
@@ -88,76 +101,28 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Permanent menu-bar entry point. The notch is the primary surface, but
-    /// when it is disabled (or a display has no notch) it was the only way into
-    /// Settings or Quit (audit IA-1).
-    private func installStatusItem() {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.title = "CR"
-        item.button?.toolTip = "Codex Roster"
-        let menu = NSMenu()
-        menu.addItem(
-            withTitle: AppLanguage.text("Mở bảng điều khiển", "Open notch"),
-            action: #selector(openNotch),
-            keyEquivalent: ""
-        )
-        menu.addItem(
-            withTitle: AppLanguage.text("Bảng điều khiển Roster", "Roster Console"),
-            action: #selector(openConsole),
-            keyEquivalent: ""
-        )
-        menu.addItem(.separator())
-        menu.addItem(
-            withTitle: AppLanguage.text("Cài đặt…", "Settings…"),
-            action: #selector(openSettings),
-            keyEquivalent: ","
-        )
-        menu.addItem(
-            withTitle: AppLanguage.text("Giới thiệu", "About"),
-            action: #selector(openAbout),
-            keyEquivalent: ""
-        )
-        menu.addItem(.separator())
-        menu.addItem(
-            withTitle: AppLanguage.text("Thoát Codex Roster", "Quit Codex Roster"),
-            action: #selector(quitApp),
-            keyEquivalent: "q"
-        )
-        for menuItem in menu.items where menuItem.action != nil {
-            menuItem.target = self
+    private func setupControllerIfNeeded() {
+        guard menuBarController == nil,
+              let (store, language, updater) = pendingDependencies else { return }
+        let manager = RosterWindowManager(store: store, language: language, updater: updater)
+        RosterConsolePresenter.onOpenConsole = { [weak manager] tab in
+            manager?.openConsole(tab: tab)
         }
-        item.menu = menu
-        statusItem = item
-    }
-
-    @objc private func openNotch() {
-        NotificationCenter.default.post(name: .showDashboard, object: nil)
-    }
-
-    @objc private func openConsole() {
-        RosterConsolePresenter.request(.operations)
-    }
-
-    @objc private func openSettings() {
-        RosterConsolePresenter.request(.settings)
-    }
-
-    @objc private func openAbout() {
-        RosterConsolePresenter.request(.about)
-    }
-
-    @objc private func quitApp() {
-        NSApp.terminate(nil)
+        let controller = MenuBarPopoverController(
+            store: store,
+            language: language,
+            updater: updater,
+            windowManager: manager
+        )
+        windowManager = manager
+        menuBarController = controller
+        controller.start()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         NotificationCenter.default.post(name: .showDashboard, object: nil)
         return true
     }
-
-    // The distributed observer lives for the whole process: AppDelegate is
-    // owned by the app for its lifetime, so there is nothing to tear down and a
-    // nonisolated deinit cannot touch main-actor state.
 }
 
 private let dashboardCardFill = AnyShapeStyle(.ultraThinMaterial)
@@ -217,11 +182,17 @@ extension View {
 struct CodexRosterApp: App {
     private static let instanceGuard = SingleInstanceGuard()
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @StateObject private var store = AccountStore()
-    @StateObject private var language = LanguageStore()
-    @StateObject private var updater = GitHubUpdater()
+    @StateObject private var store: AccountStore
+    @StateObject private var language: LanguageStore
+    @StateObject private var updater: GitHubUpdater
 
     init() {
+        let store = AccountStore()
+        let language = LanguageStore()
+        let updater = GitHubUpdater()
+        _store = StateObject(wrappedValue: store)
+        _language = StateObject(wrappedValue: language)
+        _updater = StateObject(wrappedValue: updater)
         guard Self.instanceGuard != nil else {
             DistributedNotificationCenter.default().postNotificationName(
                 .requestShowDashboard,
@@ -238,20 +209,17 @@ struct CodexRosterApp: App {
             return
         }
         NSApplication.shared.setActivationPolicy(.accessory)
+        appDelegate.configure(store: store, language: language, updater: updater)
     }
 
     var body: some Scene {
-        Window("Codex Roster Notch", id: "notch") {
-            NotchWindowView()
-                .ignoresSafeArea()
+        Settings {
+            RosterConsoleView()
                 .environmentObject(store)
                 .environmentObject(language)
                 .environmentObject(updater)
                 .environment(\.locale, language.language.locale)
         }
-        .windowStyle(.hiddenTitleBar)
-        .windowResizability(.contentSize)
-        .defaultPosition(.top)
         .commands {
             CommandGroup(replacing: .appSettings) {
                 Button(language.text("Cài đặt…", "Settings…")) {
@@ -265,7 +233,7 @@ struct CodexRosterApp: App {
                 }
             }
             CommandGroup(replacing: .newItem) {
-                Button(language.text("Thêm tài khoản…", "Add account…")) {
+                Button(language.text("Thêm tài khoản…", "Add accounts…")) {
                     NotificationCenter.default.post(name: .showAddAccount, object: nil)
                 }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
@@ -291,16 +259,7 @@ struct CodexRosterApp: App {
                 .keyboardShortcut("u", modifiers: [.command, .shift, .option])
             }
         }
-
-        Window(language.text("Bảng điều khiển", "Roster Console"), id: RosterConsoleTab.windowID) {
-            RosterConsoleView()
-                .environmentObject(store)
-                .environmentObject(language)
-                .environment(\.locale, language.language.locale)
-        }
-        .defaultSize(width: RosterSecondaryChrome.consoleWidth, height: RosterSecondaryChrome.consoleHeight)
     }
-
 }
 
 /// The single most useful thing the user can do right now. Derived from
@@ -465,7 +424,7 @@ enum NextAction {
         }
     }
 
-    /// Compact 1–2 line caption for the notch (skips all-clear noise).
+    /// Compact 1–2 line caption for the menu bar popover (skips all-clear noise).
     @MainActor
     func compactCaption(language: LanguageStore) -> String? {
         guard !isAllClear else { return nil }
@@ -1467,386 +1426,6 @@ private func formattedVietnamResetDate(_ value: String, language: AppLanguage) -
     return "around \(timeFormatter.string(from: date)) \(weekday), \(dateFormatter.string(from: date))"
 }
 
-struct AddAccountSheet: View {
-    @EnvironmentObject private var store: AccountStore
-    @EnvironmentObject private var language: LanguageStore
-    @Environment(\.dismiss) private var dismiss
-    @State private var selectedMode: AddAccountMode = .enrollOnly
-    @State private var didStartLogin = false
-    @State private var loginEmail = ""
-    @State private var loginPassword = ""
-    @State private var loginTwoFactor = ""
-
-    private var loginCredentials: OpenAILoginCredentials {
-        OpenAILoginCredentials(email: loginEmail, password: loginPassword, twoFactor: loginTwoFactor)
-    }
-
-    private var isChoosingMode: Bool {
-        !didStartLogin && store.newAccountLoginState == .idle
-    }
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                Label(language.text("Thêm tài khoản", "Add account"), systemImage: "plus.circle.fill")
-                    .font(RosterSecondaryChrome.title)
-                    .foregroundStyle(.tint)
-
-                if isChoosingMode {
-                    modeChooser
-                } else {
-                    progressBody
-                }
-            }
-            .padding(RosterSecondaryChrome.contentPadding)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .frame(width: RosterSecondaryChrome.sheetWidth)
-        .frame(maxHeight: 720)
-        .interactiveDismissDisabled(store.isPendingLogin)
-        .onAppear {
-            // Resume an in-flight login (app relaunch / sheet reopen).
-            if store.isPendingLogin || store.newAccountLoginState != .idle {
-                didStartLogin = true
-                selectedMode = store.pendingAddAccountMode ?? .addAndSwitch
-                if case .ready = store.newAccountLoginState {
-                    Task {
-                        try? await Task.sleep(for: .milliseconds(150))
-                        store.saveDetectedNewAccount()
-                    }
-                }
-            }
-        }
-        .onChange(of: store.newAccountLoginState) { _, state in
-            if case .ready = state {
-                Task {
-                    // A resumed login can publish `.ready` just before the
-                    // launcher operation releases its busy flag.
-                    try? await Task.sleep(for: .milliseconds(150))
-                    store.saveDetectedNewAccount()
-                }
-            } else if case .saved = state {
-                Task {
-                    try? await Task.sleep(for: .milliseconds(1_200))
-                    dismiss()
-                }
-            }
-        }
-        .background {
-            Color.clear
-        }
-    }
-
-    @ViewBuilder
-    private var modeChooser: some View {
-        Text(language.text(
-            "Nhập email, mật khẩu và 2fa.live, rồi chọn rõ trước khi Roster mở tab Chrome riêng tư — tránh giữ phiên cũ khi bạn muốn chuyển, và tránh đổi phiên khi bạn chỉ muốn thêm vào danh sách.",
-            "Enter email, password, and 2fa.live, then choose explicitly before Roster opens a Chrome private tab — avoid staying on the old account when you meant to switch, and avoid switching when you only wanted to enroll."
-        ))
-        .foregroundStyle(.secondary)
-
-        Picker(selection: $selectedMode) {
-            Text(language.text("Chỉ thêm · không đổi phiên", "Add only · don’t switch"))
-                .tag(AddAccountMode.enrollOnly)
-            Text(language.text("Thêm & chuyển", "Add & switch"))
-                .tag(AddAccountMode.addAndSwitch)
-        } label: {
-            EmptyView()
-        }
-        .pickerStyle(.segmented)
-
-        credentialFields
-
-        GroupBox {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(modeDetailTitle)
-                    .font(RosterSecondaryChrome.section)
-                Text(modeDetailBody)
-                    .font(RosterSecondaryChrome.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(4)
-        }
-
-        if let twoFactorError = loginCredentials.twoFactorParseError {
-            Label(twoFactorError, systemImage: "exclamationmark.triangle.fill")
-                .font(RosterSecondaryChrome.footnote)
-                .foregroundStyle(.orange)
-        }
-
-        if selectedMode == .enrollOnly, CodexLoginPort.isBusy {
-            Label(language.text(
-                "Cổng 1455/1457 đang bận — Chỉ thêm sẽ báo lỗi trừ khi bạn thoát Desktop trước (hoặc chọn Thêm & chuyển).",
-                "Ports 1455/1457 are busy — Add only will fail unless you quit Desktop first (or choose Add & switch)."
-            ), systemImage: "exclamationmark.triangle.fill")
-            .font(RosterSecondaryChrome.footnote)
-            .foregroundStyle(.orange)
-        }
-
-        HStack {
-            Spacer()
-            Button(language.text("Đóng", "Close")) {
-                dismiss()
-            }
-            Button(startButtonTitle) {
-                didStartLogin = true
-                store.startNewAccountLogin(mode: selectedMode, credentials: loginCredentials)
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(store.isBusyForActions || !loginCredentials.isReadyToStart)
-            .keyboardShortcut(.defaultAction)
-        }
-    }
-
-    @ViewBuilder
-    private var progressBody: some View {
-        Text(progressIntro)
-            .foregroundStyle(.secondary)
-
-        GroupBox {
-            HStack(spacing: 12) {
-                if isFinished {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(RosterSecondaryChrome.iconLarge)
-                        .foregroundStyle(.green)
-                } else {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(progressTitle).font(RosterSecondaryChrome.section)
-                    Text(saveStatusText)
-                        .font(RosterSecondaryChrome.callout)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(4)
-        }
-
-        if case let .saved(identity) = store.newAccountLoginState {
-            Label(language.text(
-                selectedMode == .enrollOnly
-                    ? "Đã lưu \(identity.email) vào roster. Phiên đang dùng không đổi."
-                    : "Đã lưu \(identity.email) vào Codex Roster.",
-                selectedMode == .enrollOnly
-                    ? "Saved \(identity.email) to the roster. The live session is unchanged."
-                    : "Saved \(identity.email) to Codex Roster."
-            ), systemImage: "checkmark.circle.fill")
-            .foregroundStyle(.green)
-        } else if case let .failed(message) = store.newAccountLoginState {
-            Text(message)
-                .font(RosterSecondaryChrome.footnote)
-                .foregroundStyle(.red)
-        }
-
-        if !isFinished, loginCredentials.hasTwoFactor {
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                if let totp = TwoFactorLive.code(from: loginTwoFactor, at: context.date) {
-                    HStack(spacing: 10) {
-                        Text(totp.value)
-                            .font(.system(size: 16, weight: .semibold, design: .monospaced))
-                        Text(language.text("2FA còn \(totp.remaining)s", "2FA \(totp.remaining)s left"))
-                            .font(RosterSecondaryChrome.footnote)
-                            .foregroundStyle(.secondary)
-                        Button(language.text("Sao chép", "Copy")) {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(totp.value, forType: .string)
-                        }
-                        .buttonStyle(.borderless)
-                        Spacer()
-                    }
-                }
-            }
-        }
-
-        Label(progressSafetyNote, systemImage: "lock.shield")
-            .font(RosterSecondaryChrome.footnote)
-            .foregroundStyle(.secondary)
-
-        HStack {
-            if case .failed = store.newAccountLoginState {
-                Button(language.text("Thử lại", "Try again")) {
-                    store.resetNewAccountLogin()
-                    didStartLogin = false
-                }
-                .buttonStyle(.borderedProminent)
-            }
-            Spacer()
-            Button(store.isPendingLogin
-                ? language.text("Hủy", "Cancel")
-                : language.text("Đóng", "Close")) {
-                if store.isPendingLogin {
-                    store.cancelPendingLogin()
-                } else {
-                    store.resetNewAccountLogin()
-                }
-                dismiss()
-            }
-            .disabled(store.isWorking)
-        }
-    }
-
-    @ViewBuilder
-    private var credentialFields: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(language.text("Đăng nhập OpenAI", "OpenAI sign-in"))
-                .font(RosterSecondaryChrome.section)
-            Text(language.text(
-                "Mỗi tài khoản mở một tab Chrome riêng tư (profile tạm). Email, mật khẩu và 2fa.live chỉ dùng để điền form — không lưu vào roster.",
-                "Each account opens an isolated Chrome private tab. Email, password, and 2fa.live are used only to fill the form — they are not saved to the roster."
-            ))
-            .font(RosterSecondaryChrome.footnote)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-
-            TextField(language.text("Email / username", "Email / username"), text: $loginEmail)
-                .textContentType(.username)
-                .disableAutocorrection(true)
-            SecureField(language.text("Mật khẩu", "Password"), text: $loginPassword)
-                .textContentType(.password)
-            TextField(
-                language.text("Secret 2fa.live (không phải mã WhatsApp/SMS)", "2fa.live secret (not a WhatsApp/SMS code)"),
-                text: $loginTwoFactor
-            )
-            .textContentType(NSTextContentType(rawValue: "com.codexroster.totp-secret"))
-            .disableAutocorrection(true)
-
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                if let totp = TwoFactorLive.code(from: loginTwoFactor, at: context.date) {
-                    HStack(spacing: 10) {
-                        Text(totp.value)
-                            .font(.system(size: 18, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.tint)
-                        Text(language.text("còn \(totp.remaining)s", "\(totp.remaining)s left"))
-                            .font(RosterSecondaryChrome.footnote)
-                            .foregroundStyle(.secondary)
-                        Button(language.text("Sao chép mã", "Copy code")) {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(totp.value, forType: .string)
-                        }
-                        .buttonStyle(.borderless)
-                        Spacer()
-                    }
-                }
-            }
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RosterSecondaryChrome.cardFill,
-            in: RoundedRectangle(cornerRadius: RosterSecondaryChrome.cardRadius)
-        )
-    }
-
-    private var startButtonTitle: String {
-        switch selectedMode {
-        case .enrollOnly:
-            return language.text("Thêm (giữ phiên)", "Add (keep session)")
-        case .addAndSwitch:
-            return language.text("Thêm & chuyển", "Add & switch")
-        }
-    }
-
-    private var modeDetailTitle: String {
-        switch selectedMode {
-        case .enrollOnly:
-            return language.text("Chỉ ghi vào roster", "Roster snapshot only")
-        case .addAndSwitch:
-            return language.text("Đăng nhập thành phiên đang dùng", "Become the live session")
-        }
-    }
-
-    private var modeDetailBody: String {
-        switch selectedMode {
-        case .enrollOnly:
-            return language.text(
-                "Đăng nhập trên tab Chrome riêng tư vào thư mục tạm (CODEX_HOME riêng), import auth.json vào roster. Không ghi đè ~/.codex, không tắt Desktop, không kích hoạt / auto-resume tài khoản mới. Nếu cổng 1455/1457 đang bị Desktop giữ — không thể Chỉ thêm.",
-                "Signs in through an isolated Chrome private tab under a temporary CODEX_HOME, then imports auth.json into the roster. Does not overwrite ~/.codex, quit Desktop, or activate / auto-resume the new account. If ports 1455/1457 are held by Desktop, Add only cannot run."
-            )
-        case .addAndSwitch:
-            return language.text(
-                "Sao lưu phiên hiện tại, đăng nhập vào ~/.codex trên tab Chrome riêng tư (có thể đóng Desktop nếu cổng login bận), rồi để credential mới làm phiên live. Hủy sẽ khôi phục phiên trước.",
-                "Backs up the current session, signs into ~/.codex in an isolated Chrome private tab (may quit Desktop if login ports are busy), and leaves the new credential as the live session. Cancel restores the previous session."
-            )
-        }
-    }
-
-    private var progressIntro: String {
-        switch selectedMode {
-        case .enrollOnly:
-            return language.text(
-                "Roster đang điền form trên tab Chrome riêng tư. Snapshot được lưu; phiên đang dùng không đổi.",
-                "Roster is filling the isolated Chrome private tab. A snapshot is saved; the live session stays put."
-            )
-        case .addAndSwitch:
-            return language.text(
-                "Roster đang điền form trên tab Chrome riêng tư, rồi tự nhận diện và lưu tài khoản mới làm phiên hiện tại.",
-                "Roster is filling the isolated Chrome private tab, then detects and saves the new account as the live session."
-            )
-        }
-    }
-
-    private var progressSafetyNote: String {
-        switch selectedMode {
-        case .enrollOnly:
-            return language.text(
-                "Phiên live và Desktop không bị đụng tới. Hủy chỉ xóa thư mục đăng nhập tạm.",
-                "The live session and Desktop are left alone. Cancel only discards the temporary login home."
-            )
-        case .addAndSwitch:
-            return language.text(
-                "Phiên Codex hiện tại được sao lưu trước khi đăng nhập mới. Hủy sẽ khôi phục phiên trước.",
-                "The current Codex session is backed up before a new sign-in. Cancel restores the previous session."
-            )
-        }
-    }
-
-    private var isFinished: Bool {
-        if case .saved = store.newAccountLoginState { return true }
-        return false
-    }
-
-    private var progressTitle: String {
-        switch store.newAccountLoginState {
-        case .idle, .waiting: return language.text("Đang chờ đăng nhập", "Waiting for sign-in")
-        case .ready, .saving: return language.text("Đang tự động lưu", "Saving automatically")
-        case .saved: return language.text("Đã thêm tài khoản", "Account added")
-        case .failed: return language.text("Chưa thể hoàn tất", "Could not finish")
-        }
-    }
-
-    private var saveStatusText: String {
-        switch store.newAccountLoginState {
-        case .idle:
-            return language.text("Đang mở tab Chrome riêng tư…", "Opening a Chrome private tab…")
-        case .waiting:
-            if let phase = store.loginBrowserPhase, !phase.isEmpty {
-                return phase
-            }
-            return language.text(
-                selectedMode == .enrollOnly
-                    ? "Không cần bấm thêm — Roster đang điền tab riêng tư và theo dõi credential tạm."
-                    : "Không cần bấm thêm — Roster đang điền tab riêng tư và theo dõi phiên Codex.",
-                selectedMode == .enrollOnly
-                    ? "No more clicks needed — Roster is filling the private tab and watching the temporary home."
-                    : "No more clicks needed — Roster is filling the private tab and watching the Codex session."
-            )
-        case .ready(let identity):
-            return language.text("Đã nhận diện \(identity.email).", "Detected \(identity.email).")
-        case .saving:
-            return language.text("Đang lưu và cập nhật quota…", "Saving and refreshing quota…")
-        case .saved(let identity):
-            return language.text("Đã lưu: \(identity.email)", "Saved: \(identity.email)")
-        case .failed:
-            return language.text("Không thể chuẩn bị login. Hãy thử lại.", "Could not prepare sign-in. Try again.")
-        }
-    }
-}
-
 struct ReloginAccountSheet: View {
     @EnvironmentObject private var store: AccountStore
     @EnvironmentObject private var language: LanguageStore
@@ -1854,9 +1433,14 @@ struct ReloginAccountSheet: View {
     let account: SavedAccount
     let queuedCount: Int
     let cancelQueue: () -> Void
+    var onClose: (() -> Void)? = nil
     @State private var didStart = false
     @State private var isCompleting = false
     @State private var localError: String?
+
+    private func closeWindow() {
+        if let onClose { onClose() } else { dismiss() }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -1942,7 +1526,7 @@ struct ReloginAccountSheet: View {
                     } else {
                         cancelQueue()
                     }
-                    dismiss()
+                    closeWindow()
                 }
                 .disabled(isCompleting || store.isWorking)
             }
@@ -1969,7 +1553,7 @@ struct ReloginAccountSheet: View {
                         try? await Task.sleep(for: .milliseconds(150))
                         localError = nil
                         try await store.completeRelogin(for: account)
-                        dismiss()
+                        closeWindow()
                     } catch {
                         isCompleting = false
                         localError = error.localizedDescription
@@ -1993,11 +1577,17 @@ struct AccountEditorSheet: View {
     @EnvironmentObject private var language: LanguageStore
     @Environment(\.dismiss) private var dismiss
     let account: SavedAccount
+    var onClose: (() -> Void)? = nil
     @State private var label: String
 
-    init(account: SavedAccount) {
+    init(account: SavedAccount, onClose: (() -> Void)? = nil) {
         self.account = account
+        self.onClose = onClose
         _label = State(initialValue: account.customLabel ?? "")
+    }
+
+    private func closeWindow() {
+        if let onClose { onClose() } else { dismiss() }
     }
 
     var body: some View {
@@ -2022,11 +1612,11 @@ struct AccountEditorSheet: View {
             .foregroundStyle(.secondary)
 
             HStack {
-                Button(language.text("Hủy", "Cancel")) { dismiss() }
+                Button(language.text("Hủy", "Cancel")) { closeWindow() }
                 Spacer()
                 Button(language.text("Lưu thay đổi", "Save changes")) {
                     store.updateAccount(account, label: label)
-                    dismiss()
+                    closeWindow()
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(store.isWorking)
@@ -2041,61 +1631,30 @@ struct AccountEditorSheet: View {
 }
 
 struct MenuBarView: View {
-    var notchNavigationWidth: CGFloat = 156
     @Binding var rosterFilter: RosterListFilter
     @EnvironmentObject private var store: AccountStore
     @EnvironmentObject private var language: LanguageStore
     @EnvironmentObject private var updater: GitHubUpdater
-    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         PrismQuickSwitchDeck(
-            notchNavigationWidth: notchNavigationWidth,
             rosterFilter: $rosterFilter,
-            openSettings: openSettings,
-            openOperations: openOperations,
-            openAddAccountFlow: openAddAccountFlow,
+            openSettings: { RosterConsolePresenter.request(.settings) },
+            openOperations: { RosterConsolePresenter.request(.operations) },
+            openAddAccountFlow: { NotificationCenter.default.post(name: .showAddAccount, object: nil) },
             openReloginFlow: openReloginFlow,
-            openBackupFlow: openBackupFlow,
-            openEditAccount: openEditAccount,
-            openAbout: openAbout
+            openBackupFlow: { RosterConsolePresenter.request($0 == .export ? .exportBackup : .importBackup) },
+            openEditAccount: { NotificationCenter.default.post(name: .editAccount, object: $0.id.uuidString) },
+            openAbout: { RosterConsolePresenter.request(.about) }
         )
         .onAppear {
             refreshMenuBar()
         }
     }
 
-    private func openSettings() {
-        // Named console window (not Settings scene): LSUIElement/.accessory apps
-        // often never surface showSettingsWindow:. Notch is `.statusBar`, so
-        // elevate the hub above it and collapse the panel first.
-        RosterConsolePresenter.open(.settings, using: openWindow)
-    }
-
-    private func openOperations() {
-        RosterConsolePresenter.open(.operations, using: openWindow)
-    }
-
     private func openReloginFlow(_ accountID: UUID) {
-        // Always post the clicked row's ID — never substitute "first requiresLogin".
         guard let id = accountIDForReloginNotification(in: store.accounts, capturedID: accountID) else { return }
         NotificationCenter.default.post(name: .showReloginAccount, object: id.uuidString)
-    }
-
-    private func openAddAccountFlow() {
-        NotificationCenter.default.post(name: .showAddAccount, object: nil)
-    }
-
-    private func openBackupFlow(_ op: BackupOperation) {
-        RosterConsolePresenter.open(op == .export ? .exportBackup : .importBackup, using: openWindow)
-    }
-
-    private func openEditAccount(_ account: SavedAccount) {
-        NotificationCenter.default.post(name: .editAccount, object: account.id.uuidString)
-    }
-
-    private func openAbout() {
-        RosterConsolePresenter.open(.about, using: openWindow)
     }
 
     private func refreshMenuBar() {
@@ -2135,6 +1694,7 @@ struct AboutView: View {
     private let cockpitToolsURL = URL(string: "https://github.com/jlcodes99/cockpit-tools")!
     private let codexProfilesURL = URL(string: "https://github.com/Ducksss/codex-profiles")!
     private let codexSwitchboardURL = URL(string: "https://github.com/vyctorbrzezowski/codex-switchboard")!
+    private let ccSwitchURL = URL(string: "https://github.com/farion1231/cc-switch")!
     private let vibeUsageURL = URL(string: "https://github.com/vibe-cafe/vibe-usage")!
     private let tokentabURL = URL(string: "https://github.com/damejan80/tokentab")!
     private let codeburnURL = URL(string: "https://github.com/getagentseal/codeburn")!
@@ -2178,19 +1738,19 @@ struct AboutView: View {
                 HStack(spacing: 10) {
                     AboutMetric(icon: "lock.shield.fill", title: "Local-first", detail: language.text("Dữ liệu ở trên Mac", "Data stays on this Mac"))
                     AboutMetric(icon: "waveform.path.ecg", title: language.text("Tín hiệu live", "Live signals"), detail: language.text("Quota · reset · dịch vụ", "Quota · reset · service"))
-                    AboutMetric(icon: "macbook", title: "macOS", detail: language.text("Notch native", "Native notch"))
+                    AboutMetric(icon: "menubar.rectangle", title: "macOS", detail: language.text("Thanh menu native", "Native menu bar"))
                 }
 
                 HStack(alignment: .top, spacing: 14) {
                     AboutPanel(title: language.text("Tóm tắt", "Overview"), icon: "person.3.sequence.fill") {
                         AboutBullet(icon: "person.crop.circle", text: language.text("Nhìn ngay phiên đang dùng, quota, thời điểm reset và banked reset.", "See the active session, quota, reset time, and banked resets at a glance."))
                         AboutBullet(icon: "antenna.radiowaves.left.and.right", text: language.text("Theo dõi live trạng thái OpenAI và Codex Reset outlook công khai.", "Monitor OpenAI service health and the public Codex Reset outlook live."))
-                        AboutBullet(icon: "arrow.left.arrow.right.circle", text: language.text("Chuyển nhanh từ notch đến tài khoản còn quota hoặc có banked reset.", "Quick-switch from the notch to accounts with usable quota or banked resets."))
+                        AboutBullet(icon: "arrow.left.arrow.right.circle", text: language.text("Chuyển nhanh từ thanh menu đến tài khoản còn quota hoặc có banked reset.", "Quick-switch from the menu bar to accounts with usable quota or banked resets."))
                     }
 
                     AboutPanel(title: language.text("Quyền riêng tư", "Privacy"), icon: "hand.raised.fill") {
                         AboutBullet(icon: "internaldrive", text: language.text("Snapshot tài khoản và backup được lưu cục bộ trên máy này.", "Account snapshots and backups are stored locally on this Mac."))
-                        AboutBullet(icon: "eye.slash", text: language.text("Email, mật khẩu và 2fa.live nhập lúc thêm tài khoản chỉ nằm trong bộ nhớ để điền tab Chrome riêng tư — không lưu vào roster hay snapshot.", "Email, password, and 2fa.live entered while adding an account stay in memory to fill an isolated Chrome private tab — they are not saved to the roster or snapshot."))
+                        AboutBullet(icon: "eye.slash", text: language.text("Email, mật khẩu, 2fa.live và link Phone CDK nhập lúc thêm tài khoản chỉ nằm trong bộ nhớ để điền tab Chrome riêng tư — không lưu vào roster hay snapshot.", "Email, password, 2fa.live, and Phone CDK links entered while adding accounts stay in memory for an isolated Chrome private tab — they are not saved to the roster or snapshot."))
                     }
                 }
 
@@ -2217,13 +1777,13 @@ struct AboutView: View {
 
                 AboutDisclosurePanel(title: language.text("Chi tiết tính năng", "Feature details"), icon: "checklist") {
                     AboutFeatureGroup(title: language.text("Tài khoản & phiên", "Accounts & sessions")) {
-                        AboutBullet(icon: "person.badge.plus", text: language.text("Thêm tài khoản trên tab Chrome riêng tư: nhập email, mật khẩu và 2fa.live ngay trên sheet, Roster điền form rồi lưu phiên Codex.", "Add an account in an isolated Chrome private tab: enter email, password, and 2fa.live on the sheet; Roster fills the form and then saves the Codex session."))
+                        AboutBullet(icon: "person.badge.plus", text: language.text("Thêm 1 hoặc nhiều tài khoản cùng lúc trên tab Chrome riêng tư: dán danh sách (tự tách email, mật khẩu, 2fa.live và Phone CDK), Roster lần lượt điền form rồi lưu từng phiên Codex.", "Add one or multiple accounts at once in isolated Chrome private tabs: smart-paste credentials (auto-extracting email, password, 2fa.live, and Phone CDK), then Roster fills and saves each Codex session."))
                         AboutBullet(icon: "pencil", text: language.text("Đặt tên, sửa, lưu trữ, khôi phục và xóa từng tài khoản đã lưu.", "Label, edit, archive, restore, and remove each saved account."))
                         AboutBullet(icon: "tablecells", text: language.text("Danh sách tài khoản trong Tổng quan, sắp xếp theo quota còn lại; bấm vào từng dòng để xem chi tiết và thao tác.", "The Overview account list, ordered by remaining quota; open a row for details and actions."))
                     }
                     AboutFeatureGroup(title: language.text("Quota & chuyển tài khoản", "Quota & switching")) {
                         AboutBullet(icon: "gauge.with.dots.needle.50percent", text: language.text("Theo dõi quota Codex, thời điểm reset và gói ChatGPT; làm mới tài khoản đang dùng mỗi phút hoặc kiểm tra toàn bộ theo yêu cầu.", "Track Codex quota, reset timing, and ChatGPT plan; refresh the active account every minute or check every account on demand."))
-                        AboutBullet(icon: "arrow.left.arrow.right.circle", text: language.text("Chuyển nhanh từ notch; bao gồm tài khoản 0% đang giữ banked reset.", "Quick-switch from the notch; includes 0% accounts holding a banked reset."))
+                        AboutBullet(icon: "arrow.left.arrow.right.circle", text: language.text("Chuyển nhanh từ thanh menu; bao gồm tài khoản 0% đang giữ banked reset.", "Quick-switch from the menu bar; includes 0% accounts holding a banked reset."))
                         AboutBullet(icon: "arrow.triangle.2.circlepath", text: language.text("Tự động chuyển khi hết quota (tùy chọn): đóng ChatGPT nếu cần, đổi phiên ~/.codex, rồi mở lại Desktop để khớp Roster; không lặp khi mọi tài khoản đều hết quota.", "Optional auto-switch when exhausted: close ChatGPT if needed, switch ~/.codex, then relaunch Desktop to match Roster; never loops when every account is exhausted."))
                         AboutBullet(icon: "arrow.clockwise.icloud", text: language.text("Nút “Mở lại ChatGPT theo phiên này” đóng rồi mở Desktop để khớp ~/.codex ngay.", "“Relaunch ChatGPT with this session” quits and reopens Desktop to match ~/.codex immediately."))
                     }
@@ -2234,7 +1794,7 @@ struct AboutView: View {
                         AboutBullet(icon: "arrow.counterclockwise", text: language.text("Khôi phục danh sách hoặc phiên sao lưu gần nhất sau khi xác nhận.", "Restore the latest account list or saved sessions after confirmation."))
                     }
                     AboutFeatureGroup(title: language.text("Trải nghiệm hệ thống", "System experience")) {
-                        AboutBullet(icon: "macbook", text: language.text("Notch là bảng điều khiển chính: quota, chuyển nhanh, tự chuyển, trạng thái dịch vụ, refresh, cài đặt và thoát. Bật/tắt trong Cài đặt, mở bằng ⌃⌥R, đóng bằng Esc.", "The notch is the main control surface: quota, quick switching, auto-switch, service state, refresh, settings, and quit. Toggle it in Settings, open with ⌃⌥R, close with Esc."))
+                        AboutBullet(icon: "menubar.rectangle", text: language.text("Thanh menu là bảng điều khiển chính: quota ngay trên menu bar, chuyển nhanh, tự chuyển, trạng thái dịch vụ, refresh, cài đặt và thoát. Mở bằng ⌃⌥R, đóng bằng Esc.", "The menu bar popover is the main control surface: live menu-bar quota, quick switching, auto-switch, service state, refresh, settings, and quit. Open with ⌃⌥R, close with Esc."))
                         AboutBullet(icon: "power", text: language.text("Tùy chọn mở Codex Roster khi đăng nhập macOS; hỗ trợ phím tắt, Dark Mode và song ngữ Việt–Anh (mặc định theo hệ thống).", "Optionally launch at macOS sign-in; supports keyboard shortcuts, Dark Mode, and Vietnamese–English (defaults to system language)."))
                         AboutBullet(icon: "desktopcomputer", text: language.text("macOS là nền tảng duy nhất đang được phát triển và phát hành; app Windows và Linux hiện tạm dừng, mã nguồn được giữ lại để bảo trì trong tương lai.", "macOS is the only actively developed and released platform; Windows and Linux apps are paused, with source retained for future maintenance."))
                     }
@@ -2278,8 +1838,8 @@ struct AboutView: View {
                 AboutDisclosurePanel(title: language.text("Nguồn tham khảo & giấy phép", "References & licenses"), icon: "link") {
                     VStack(alignment: .leading, spacing: 10) {
                         Text(language.text(
-                            "Đã đối chiếu lại nguồn ngày 22/09/2026 với CREDITS.md. Nền tảng gốc và từng nguồn tham khảo được ghi rõ vai trò, giấy phép và ranh giới sử dụng bên dưới.",
-                            "Sources re-audited on September 22, 2026 against CREDITS.md. The original foundation and every reference are listed below with their role, license, and usage boundary."
+                            "Đã đối chiếu lại nguồn ngày 13/12/2026 với CREDITS.md. Nền tảng gốc và từng nguồn tham khảo được ghi rõ vai trò, giấy phép và ranh giới sử dụng bên dưới.",
+                            "Sources re-audited on December 13, 2026 against CREDITS.md. The original foundation and every reference are listed below with their role, license, and usage boundary."
                         ))
                         .font(RosterSecondaryChrome.callout)
                         .foregroundStyle(.secondary)
@@ -2291,9 +1851,15 @@ struct AboutView: View {
                         )
                         ReferenceLink(
                             title: "steipete / CodexBar",
-                            detail: language.text("Tham khảo UX notch, trạng thái quota, reset và schema usage đa provider; triển khai độc lập.", "Reference for notch UX, quota/reset states, and multi-provider usage schemas; independently implemented."),
+                            detail: language.text("Tham khảo UX thanh menu, trạng thái quota, pace thời gian, reset và schema usage; triển khai độc lập.", "Reference for menu-bar UX, quota/reset states, time pace markers, and usage schemas; independently implemented."),
                             badge: "MIT · UI/UX reference",
                             url: codexBarURL
+                        )
+                        ReferenceLink(
+                            title: "farion1231 / cc-switch",
+                            detail: language.text("Tham khảo cơ chế ghi credential an toàn (rollback guard) và thanh tiến độ thời gian quota; triển khai độc lập.", "Reference for crash-safe credential writes (rollback guards) and quota time-progress markers; independently reimplemented."),
+                            badge: "MIT · safety / UI reference",
+                            url: ccSwitchURL
                         )
                         ReferenceLink(
                             title: "jlcodes99 / cockpit-tools",

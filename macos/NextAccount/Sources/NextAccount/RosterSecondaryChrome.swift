@@ -149,18 +149,27 @@ extension Notification.Name {
     static let codexRosterQuotaResetPulse = Notification.Name("codexRoster.quotaResetPulse")
 }
 
-/// Present the single secondary hub above the notch and select a tab.
+/// Present the single secondary hub and select a tab.
 @MainActor
 enum RosterConsolePresenter {
-    static func open(_ tab: RosterConsoleTab, using openWindow: OpenWindowAction) {
+    static var onOpenConsole: ((RosterConsoleTab) -> Void)?
+
+    static func open(_ tab: RosterConsoleTab, using _: OpenWindowAction? = nil) {
         RosterConsoleSelection.shared.select(tab)
-        openWindow(id: RosterConsoleTab.windowID)
-        RosterWindowSurface.presentNamedWindow(id: RosterConsoleTab.windowID)
+        if let onOpenConsole {
+            onOpenConsole(tab)
+        } else {
+            NotificationCenter.default.post(name: .openRosterConsole, object: tab.rawValue)
+        }
     }
 
-    /// For Commands / menu actions that lack `OpenWindowAction` — listeners with `openWindow` handle it.
+    /// For Commands / menu actions that lack `OpenWindowAction`.
     static func request(_ tab: RosterConsoleTab) {
         RosterConsoleSelection.shared.select(tab)
-        NotificationCenter.default.post(name: .openRosterConsole, object: tab.rawValue)
+        if let onOpenConsole {
+            onOpenConsole(tab)
+        } else {
+            NotificationCenter.default.post(name: .openRosterConsole, object: tab.rawValue)
+        }
     }
 }

@@ -93,7 +93,7 @@ Xem bảng "Còn lại" trong [IMPLEMENTATION-STATUS.md](IMPLEMENTATION-STATUS.m
 
 ## Kiểm chứng trên dữ liệu thật — 2026-10-18 (điều tra `—` quota)
 
-**Bối cảnh:** panel Roster hiển thị 3 tài khoản `@utc2eduvn.onmicrosoft.com` (Adam Taylor, John Thomas, Kevin Clark) với `5h —` và `7d —`.
+**Bối cảnh:** panel Roster hiển thị 3 tài khoản `@example.invalid` (Account A, Account B, Account C) với `5h —` và `7d —`.
 
 **Nguyên nhân gốc (do ChatGPT Desktop trả về, không phải suy đoán):**
 `error_code: account_deactivated` — *"You do not have an account because it has been deleted or deactivated"* (request_id `b0e6f27d-…`). Ba tài khoản này **đã bị OpenAI vô hiệu hoá**; access token lưu từ 06/10 đã hết hạn và refresh token không thể đổi phiên nữa. Roster không thể tự phát hiện điều này vì thiết kế **không** xoay refresh token của tài khoản không hoạt động — nên nó chỉ biết `access_token_unauthorized`.
@@ -107,6 +107,6 @@ Xem bảng "Còn lại" trong [IMPLEMENTATION-STATUS.md](IMPLEMENTATION-STATUS.m
 
 **Kiểm chứng `refresh-usage` (theo yêu cầu):** chạy 0,77s, chỉ probe **1** tài khoản (active), bỏ qua **19** (6 cache còn mới, 13 lỗi AT deferred — trong đó có 3 tài khoản trên). Không đổi phiên: active trước/sau giống nhau, `~/.codex/auth.json` không bị ghi.
 
-**Sự cố phát sinh và khắc phục:** activate Adam Taylor (để lấy quota) đưa tài khoản đã bị vô hiệu hoá vào phiên live → ChatGPT Desktop hiện "Authentication Error / account_deactivated". Đã khôi phục ngay phiên cũ: `activate 52fc072e-…` (ellisususanr733@googlemail.com) → xác minh `usage` trả `Plus, 5h 100%, 7d 100%, source=live_access_token`.
+**Sự cố phát sinh và khắc phục:** activate Account A (để lấy quota) đưa tài khoản đã bị vô hiệu hoá vào phiên live → ChatGPT Desktop hiện "Authentication Error / account_deactivated". Đã khôi phục ngay phiên cũ: `activate 52fc072e-…` (`active-account@example.invalid`) → xác minh `usage` trả `Plus, 5h 100%, 7d 100%, source=live_access_token`.
 
-**Trạng thái cuối:** phiên live = `ellisususanr733@googlemail.com` (Plus, hoạt động); ChatGPT Desktop chạy lại; 3 tài khoản trên nên được **archive** (không xoá) vì không thể phục hồi nếu OpenAI đã vô hiệu hoá.
+**Trạng thái cuối:** phiên live = `active-account@example.invalid` (Plus, hoạt động); ChatGPT Desktop chạy lại; 3 tài khoản trên nên được **archive** (không xoá) vì không thể phục hồi nếu OpenAI đã vô hiệu hoá.

@@ -1,5 +1,18 @@
+import AppKit
 import Darwin
 import Foundation
+
+enum LoginBrowserMode: String, CaseIterable, Identifiable, Equatable {
+    /// Clean isolated Chrome Incognito window with a dedicated `--user-data-dir`.
+    /// When `credentials != nil`, attaches CDP for autofill; when `credentials == nil`
+    /// (Google / SSO / manual relogin), skips `--remote-debugging-port` completely
+    /// so Google never flags the browser as automated.
+    case isolatedChrome
+    /// System default browser via `codex login` (reuses signed-in Google / SSO sessions).
+    case systemDefaultBrowser
+
+    var id: String { rawValue }
+}
 
 /// Isolated Chrome Incognito window for one `codex login`.
 /// A unique `--user-data-dir` is required: Chrome shares cookies across every
@@ -11,15 +24,21 @@ final class ChromePrivateLoginSession {
     private let urlFile: URL
     let openInterceptorDirectory: URL
     private let profileDirectory: URL
-    private let debugPort: UInt16
+    private let debugPort: UInt16?
     private let chromePath: String
     private let credentials: OpenAILoginCredentials?
+    private let autoOpenPhoneCdk: Bool
     private var chromeProcess: Process?
     private var watchTask: Task<Void, Never>?
     private var fillTask: Task<Void, Never>?
     private var cdp: ChromeDevToolsClient?
+    private var didAutoOpenPhoneCdk = false
     private(set) var phaseMessage: String?
     var onPhase: ((String?) -> Void)?
+
+    var usesAutomation: Bool {
+        credentials?.isReadyToStart == true
+    }
 
     static func chromeExecutablePath() -> String? {
         let environment = ProcessInfo.processInfo.environment
@@ -35,7 +54,36 @@ final class ChromePrivateLoginSession {
             .first(where: { FileManager.default.isExecutableFile(atPath: $0) })
     }
 
-    static func begin(credentials: OpenAILoginCredentials?) throws -> ChromePrivateLoginSession {
+    static func chromeArguments(
+        profileDirectory: URL,
+        debugPort: UInt16?,
+        url: String
+    ) -> [String] {
+        var args = [
+            "--user-data-dir=\(profileDirectory.path)",
+            "--incognito",
+            "--new-window",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-features=Translate,MediaRouter"
+        ]
+        if let debugPort {
+            args.append(contentsOf: [
+                "--disable-extensions",
+                "--disable-sync",
+                "--remote-debugging-address=127.0.0.1",
+                "--remote-debugging-port=\(debugPort)",
+                "--remote-allow-origins=http://127.0.0.1:\(debugPort)"
+            ])
+        }
+        args.append(url)
+        return args
+    }
+
+    static func begin(
+        credentials: OpenAILoginCredentials?,
+        autoOpenPhoneCdk: Bool = true
+    ) throws -> ChromePrivateLoginSession {
         guard let chromePath = chromeExecutablePath() else {
             throw ChromePrivateLoginError.chromeMissing
         }
@@ -46,16 +94,21 @@ final class ChromePrivateLoginSession {
         let profile = root.appendingPathComponent("profile", isDirectory: true)
         try FileManager.default.createDirectory(at: interceptor, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: interceptor.path)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: profile.path)
         let urlFile = root.appendingPathComponent("oauth-url.txt")
         try Self.writeOpenInterceptor(to: interceptor, urlFile: urlFile)
+        let debugPort = credentials?.isReadyToStart == true ? try ephemeralLoopbackPort() : nil
         let session = ChromePrivateLoginSession(
             workDirectory: root,
             urlFile: urlFile,
             openInterceptorDirectory: interceptor,
             profileDirectory: profile,
-            debugPort: try ephemeralLoopbackPort(),
+            debugPort: debugPort,
             chromePath: chromePath,
-            credentials: credentials
+            credentials: credentials,
+            autoOpenPhoneCdk: autoOpenPhoneCdk
         )
         return session
     }
@@ -65,9 +118,10 @@ final class ChromePrivateLoginSession {
         urlFile: URL,
         openInterceptorDirectory: URL,
         profileDirectory: URL,
-        debugPort: UInt16,
+        debugPort: UInt16?,
         chromePath: String,
-        credentials: OpenAILoginCredentials?
+        credentials: OpenAILoginCredentials?,
+        autoOpenPhoneCdk: Bool
     ) {
         self.workDirectory = workDirectory
         self.urlFile = urlFile
@@ -76,6 +130,7 @@ final class ChromePrivateLoginSession {
         self.debugPort = debugPort
         self.chromePath = chromePath
         self.credentials = credentials
+        self.autoOpenPhoneCdk = autoOpenPhoneCdk
     }
 
     var pathPrefix: String { openInterceptorDirectory.path }
@@ -84,6 +139,23 @@ final class ChromePrivateLoginSession {
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard TwoFactorLive.isOpenAILoginURL(trimmed) else { return }
         try? trimmed.write(to: urlFile, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: urlFile.path)
+    }
+
+    func openPhoneCdkTabIfAvailable() {
+        guard let url = credentials?.validatedPhoneCdkURL else { return }
+        didAutoOpenPhoneCdk = true
+        Task {
+            do {
+                if let cdp, await cdp.waitUntilReady() {
+                    try await cdp.openURL(url.absoluteString)
+                    return
+                }
+            } catch {
+                Diagnostics.logFailure("open Phone CDK tab via CDP", error)
+            }
+            NSWorkspace.shared.open(url)
+        }
     }
 
     func startWatching() {
@@ -130,8 +202,9 @@ final class ChromePrivateLoginSession {
 
     private func openPrivateWindow(url: String) throws {
         if let chromeProcess, chromeProcess.isRunning {
-            // Same isolated Chrome instance: open another private tab via CDP if possible.
-            Task { try? await self.cdp?.openURL(url) }
+            if cdp != nil {
+                Task { try? await self.cdp?.openURL(url) }
+            }
             return
         }
         publish(AppLanguage.text(
@@ -140,20 +213,11 @@ final class ChromePrivateLoginSession {
         ))
         let process = Process()
         process.executableURL = URL(fileURLWithPath: chromePath)
-        process.arguments = [
-            "--user-data-dir=\(profileDirectory.path)",
-            "--incognito",
-            "--new-window",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-extensions",
-            "--disable-sync",
-            "--disable-features=Translate,MediaRouter",
-            "--remote-debugging-address=127.0.0.1",
-            "--remote-debugging-port=\(debugPort)",
-            "--remote-allow-origins=*",
-            url
-        ]
+        process.arguments = Self.chromeArguments(
+            profileDirectory: profileDirectory,
+            debugPort: usesAutomation ? debugPort : nil,
+            url: url
+        )
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         try process.run()
@@ -161,10 +225,19 @@ final class ChromePrivateLoginSession {
     }
 
     private func startFillingIfNeeded() {
+        guard let debugPort = self.debugPort,
+              let credentials = self.credentials,
+              credentials.isReadyToStart else {
+            self.publish(AppLanguage.text(
+                "Cửa sổ Chrome riêng tư đã mở — hãy đăng nhập (Google / SSO / Email) và chọn workspace nếu được hỏi.",
+                "Clean Chrome Incognito window is open — sign in (Google / SSO / Email) and choose your workspace if prompted."
+            ))
+            return
+        }
         guard fillTask == nil else { return }
         fillTask = Task { [weak self] in
             guard let self else { return }
-            let client = ChromeDevToolsClient(port: self.debugPort)
+            let client = ChromeDevToolsClient(port: debugPort)
             self.cdp = client
             for _ in 0..<50 {
                 if Task.isCancelled { return }
@@ -175,13 +248,6 @@ final class ChromePrivateLoginSession {
                 self.publish(AppLanguage.text(
                     "Chrome đã mở — hãy hoàn tất đăng nhập trong tab riêng tư.",
                     "Chrome is open — finish signing in in the private tab."
-                ))
-                return
-            }
-            guard let credentials = self.credentials, credentials.isReadyToStart else {
-                self.publish(AppLanguage.text(
-                    "Hãy đăng nhập trong tab Chrome riêng tư vừa mở.",
-                    "Sign in in the Chrome private tab that just opened."
                 ))
                 return
             }
@@ -207,9 +273,25 @@ final class ChromePrivateLoginSession {
                     password: credentials.trimmedPassword,
                     otp: code
                 )) ?? "waiting"
+
+                if (step == "skip-delivered-otp" || step == "phone-verification"),
+                   self.autoOpenPhoneCdk,
+                   !self.didAutoOpenPhoneCdk,
+                   let cdkURL = credentials.validatedPhoneCdkURL {
+                    self.didAutoOpenPhoneCdk = true
+                    try? await client.openURL(cdkURL.absoluteString)
+                    lastStep = step
+                    self.publish(AppLanguage.text(
+                        "OpenAI yêu cầu xác minh SMS/điện thoại — đã mở tab Phone CDK trong Chrome.",
+                        "OpenAI requested SMS/phone verification — opened the Phone CDK tab in Chrome."
+                    ))
+                    try? await Task.sleep(for: .milliseconds(900))
+                    continue
+                }
+
                 if step != lastStep {
                     lastStep = step
-                    self.publish(Self.phaseText(for: step))
+                    self.publish(Self.phaseText(for: step, hasPhoneCdk: credentials.hasPhoneCdk))
                 }
                 if step == "callback" || step == "done" {
                     self.publish(AppLanguage.text(
@@ -223,12 +305,14 @@ final class ChromePrivateLoginSession {
         }
     }
 
-    private static func phaseText(for step: String) -> String {
+    private static func phaseText(for step: String, hasPhoneCdk: Bool) -> String {
         switch step {
         case "email":
             return AppLanguage.text("Đã điền email — đang tiếp tục…", "Filled email — continuing…")
         case "password":
             return AppLanguage.text("Đã điền mật khẩu — đang tiếp tục…", "Filled password — continuing…")
+        case "email+password":
+            return AppLanguage.text("Đã điền email & mật khẩu — đang tiếp tục…", "Filled email & password — continuing…")
         case "otp", "totp":
             return AppLanguage.text("Đã điền mã authenticator 2FA — đang xác minh…", "Filled authenticator 2FA — verifying…")
         case "password-method":
@@ -237,7 +321,28 @@ final class ChromePrivateLoginSession {
             return AppLanguage.text("Đang chọn ứng dụng xác thực (không dùng WhatsApp/SMS)…", "Choosing authenticator app (not WhatsApp/SMS)…")
         case "try-another-method":
             return AppLanguage.text("Bỏ qua WhatsApp/SMS OTP — chuyển sang authenticator…", "Skipping WhatsApp/SMS OTP — switching to authenticator…")
-        case "skip-delivered-otp":
+        case "manual-challenge":
+            return AppLanguage.text(
+                "Trang đang yêu cầu xác minh thủ công (CAPTCHA/Turnstile) — hãy hoàn tất trong cửa sổ Chrome riêng tư.",
+                "Manual verification (CAPTCHA/Turnstile) is required — please complete it in the Chrome private window."
+            )
+        case "workspace-picker":
+            return AppLanguage.text(
+                "OpenAI đang yêu cầu chọn workspace (Business / Team / Personal) — hãy chọn trong cửa sổ Chrome.",
+                "OpenAI is asking to choose a workspace (Business / Team / Personal) — select one in Chrome."
+            )
+        case "email-otp":
+            return AppLanguage.text(
+                "OpenAI yêu cầu mã xác minh email — hãy nhập mã từ hộp thư vào cửa sổ Chrome.",
+                "OpenAI requested an email verification code — enter the code from your inbox in Chrome."
+            )
+        case "skip-delivered-otp", "phone-verification":
+            if hasPhoneCdk {
+                return AppLanguage.text(
+                    "Trang đang hỏi mã SMS/WhatsApp/điện thoại — dùng tab Phone CDK nếu cần.",
+                    "This page asks for an SMS/WhatsApp/phone code — use the Phone CDK tab if needed."
+                )
+            }
             return AppLanguage.text(
                 "Trang đang hỏi mã WhatsApp/SMS/email — không điền 2FA. Chọn Authenticator nếu có.",
                 "This page wants a WhatsApp/SMS/email code — not filling 2FA. Choose Authenticator if shown."
@@ -454,6 +559,21 @@ final class ChromeDevToolsClient: @unchecked Sendable {
         _ = try await send(method: "Runtime.enable", params: [:])
     }
 
+    private func receiveWithTimeout(from socket: URLSessionWebSocketTask, seconds: TimeInterval) async throws -> URLSessionWebSocketTask.Message {
+        try await withThrowingTaskGroup(of: URLSessionWebSocketTask.Message.self) { group in
+            group.addTask {
+                try await socket.receive()
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(seconds))
+                throw URLError(.timedOut)
+            }
+            let message = try await group.next()!
+            group.cancelAll()
+            return message
+        }
+    }
+
     private func send(method: String, params: [String: Any]) async throws -> [String: Any] {
         let id: Int = {
             lock.lock()
@@ -477,7 +597,15 @@ final class ChromeDevToolsClient: @unchecked Sendable {
         try await webSocket.send(.string(text))
         let deadline = Date().addingTimeInterval(3)
         while Date() < deadline {
-            let message = try await webSocket.receive()
+            let remaining = max(0.1, deadline.timeIntervalSinceNow)
+            let message: URLSessionWebSocketTask.Message
+            do {
+                message = try await receiveWithTimeout(from: webSocket, seconds: remaining)
+            } catch {
+                webSocket.cancel(with: .goingAway, reason: nil)
+                self.webSocket = nil
+                throw error
+            }
             let raw: Data
             switch message {
             case .string(let string):
@@ -499,6 +627,8 @@ final class ChromeDevToolsClient: @unchecked Sendable {
                 return object
             }
         }
+        webSocket.cancel(with: .goingAway, reason: nil)
+        self.webSocket = nil
         throw URLError(.timedOut)
     }
 }
@@ -532,6 +662,7 @@ enum OpenAILoginFillScript {
             return null;
           };
           const setNative = (el, value) => {
+            if (el.value === value) return;
             const proto = el instanceof HTMLTextAreaElement
               ? HTMLTextAreaElement.prototype
               : HTMLInputElement.prototype;
@@ -551,8 +682,28 @@ enum OpenAILoginFillScript {
           const clickables = () => Array.from(document.querySelectorAll("button, a, [role=button], [role=radio], [role=option], label"));
           if (/localhost|127\\.0\\.0\\.1/.test(location.hostname || "")) return "callback";
 
+          const pageKey = (location.pathname || "") + "|" + (document.title || "");
+          const now = Date.now();
+          const state = window.__codexRosterFillState || (window.__codexRosterFillState = { key: "", step: "", at: 0 });
+          const throttled = (step) => state.key === pageKey && state.step === step && (now - state.at) < 2500;
+          const mark = (step) => { state.key = pageKey; state.step = step; state.at = now; return step; };
+
           const pageText = textOf(document.body);
-          const deliveredOtpPage = /whatsapp|whats\\s*app|text message|\\bsms\\b|tin nhắn|số điện thoại|phone number|gửi mã|sent a (6-digit )?code|code (was )?sent to your (phone|email|whatsapp)|we (texted|emailed|sent) you a code|one-time password|otp (to|via) (sms|email|whatsapp)/i.test(pageText);
+          const challengeDetected = /verify you are human|checking your browser|cf-turnstile|challenges\\.cloudflare|arkose|recaptcha|hcaptcha|complete the puzzle/i.test(pageText)
+            || !!document.querySelector("iframe[src*='turnstile'], iframe[src*='arkoselabs'], iframe[src*='recaptcha'], iframe[src*='hcaptcha']");
+          if (challengeDetected) {
+            return "manual-challenge";
+          }
+
+          const workspacePicker = /\\/workspace\\b|select-workspace/i.test(location.pathname || "")
+            || /select a workspace|choose a workspace|select your workspace|which workspace|chọn không gian làm việc|chọn workspace/i.test(pageText);
+          if (workspacePicker) {
+            return "workspace-picker";
+          }
+
+          const phoneOrSmsPage = /whatsapp|whats\\s*app|\\bsms\\b|text message|tin nhắn|số điện thoại|phone number|enter your phone/i.test(pageText);
+
+          const deliveredOtpPage = /whatsapp|whats\\s*app|text message|\\bsms\\b|tin nhắn|số điện thoại|phone number|gửi mã|sent a (6-digit )?code|code (was )?sent to your (phone|email|whatsapp)|we (texted|emailed|sent) you a code|one-time password|otp (to|via) (sms|email|whatsapp)|enter your phone/i.test(pageText);
           const authenticatorPage = /authenticator|authentication app|google authenticator|authy|totp|ứng dụng xác thực|enter (the )?(code|otp) from your authenticator/i.test(pageText);
           const deliveredField = (el) => /whatsapp|whats\\s*app|\\bsms\\b|text message|phone|email.?code|tin nhắn/i.test(contextOf(el));
           const authenticatorChoice = clickables().find((el) =>
@@ -563,12 +714,18 @@ enum OpenAILoginFillScript {
             /try another method|try a different method|use (a )?different method|phương thức khác|cách khác/i.test(textOf(el))
           );
 
-          if (authenticatorChoice && !authenticatorPage) {
-            authenticatorChoice.click();
+          if (c.otp && authenticatorChoice && !authenticatorPage) {
+            if (!throttled("2fa-method")) {
+              authenticatorChoice.click();
+              return mark("2fa-method");
+            }
             return "2fa-method";
           }
-          if (deliveredOtpPage && !authenticatorPage && tryAnother) {
-            tryAnother.click();
+          if (c.otp && deliveredOtpPage && !authenticatorPage && tryAnother) {
+            if (!throttled("try-another-method")) {
+              tryAnother.click();
+              return mark("try-another-method");
+            }
             return "try-another-method";
           }
 
@@ -580,19 +737,35 @@ enum OpenAILoginFillScript {
             "input[id=email-input]",
             "input[id*=email i]"
           ]);
-          if (emailEl) {
-            setNative(emailEl, c.email);
-            clickSubmit();
-            return "email";
-          }
           const passEl = first([
             "input[type=password]",
             "input[name=password]",
             "input[autocomplete=current-password]"
           ]);
+
+          if (emailEl && passEl) {
+            if (!throttled("email+password")) {
+              setNative(emailEl, c.email);
+              setNative(passEl, c.password);
+              clickSubmit();
+              return mark("email+password");
+            }
+            return "email+password";
+          }
+          if (emailEl) {
+            if (!throttled("email")) {
+              setNative(emailEl, c.email);
+              clickSubmit();
+              return mark("email");
+            }
+            return "email";
+          }
           if (passEl) {
-            setNative(passEl, c.password);
-            clickSubmit();
+            if (!throttled("password")) {
+              setNative(passEl, c.password);
+              clickSubmit();
+              return mark("password");
+            }
             return "password";
           }
           const passwordMethod = clickables().find((el) =>
@@ -600,17 +773,24 @@ enum OpenAILoginFillScript {
             !/one-time|otp|whatsapp|sms/i.test(textOf(el))
           );
           if (passwordMethod) {
-            passwordMethod.click();
+            if (!throttled("password-method")) {
+              passwordMethod.click();
+              return mark("password-method");
+            }
             return "password-method";
           }
 
           const splitOtp = Array.from(document.querySelectorAll("input[maxlength='1']")).filter(visible);
           if (splitOtp.length >= 4 && !authenticatorPage) {
-            if (tryAnother) {
-              tryAnother.click();
+            if (c.otp && tryAnother) {
+              if (!throttled("try-another-method")) {
+                tryAnother.click();
+                return mark("try-another-method");
+              }
               return "try-another-method";
             }
-            return "skip-delivered-otp";
+            if (c.otp) return "skip-delivered-otp";
+            return phoneOrSmsPage ? "phone-verification" : "email-otp";
           }
 
           if (c.otp && authenticatorPage) {
@@ -623,13 +803,17 @@ enum OpenAILoginFillScript {
               "input[id*=authenticator i]"
             ]);
             if (totpEl && !deliveredField(totpEl)) {
-              setNative(totpEl, c.otp);
-              clickSubmit();
+              if (!throttled("totp")) {
+                setNative(totpEl, c.otp);
+                clickSubmit();
+                return mark("totp");
+              }
               return "totp";
             }
           }
           if ((deliveredOtpPage || splitOtp.length >= 4) && !authenticatorPage) {
-            return "skip-delivered-otp";
+            if (c.otp) return "skip-delivered-otp";
+            return phoneOrSmsPage ? "phone-verification" : "email-otp";
           }
           return "waiting";
         })()

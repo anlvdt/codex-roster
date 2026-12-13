@@ -47,6 +47,8 @@ where
                                 subject: account.subject.clone(),
                                 name: account.name.clone(),
                                 plan_label: account.plan_label.clone(),
+                                workspace_id: account.workspace_id.clone(),
+                                workspace_name: account.workspace_name.clone(),
                             }
                             .matches(identity)
                         })
@@ -667,6 +669,8 @@ where
                 subject: account.subject.clone(),
                 name: account.name.clone(),
                 plan_label: account.plan_label.clone(),
+                workspace_id: account.workspace_id.clone(),
+                workspace_name: account.workspace_name.clone(),
             };
             if let Some(local) = crate::claude_quota_bridge::read_usage(&dir, &identity, now) {
                 account.usage = Some(local_quota_display(local, account.usage.as_ref()));
@@ -968,6 +972,8 @@ fn saved_openai_identity(
         subject: account.subject.clone(),
         name: account.name.clone(),
         plan_label: account.plan_label.clone(),
+        workspace_id: account.workspace_id.clone(),
+        workspace_name: account.workspace_name.clone(),
     }
 }
 
@@ -983,6 +989,8 @@ fn account_view_from_saved(
         name: account.name,
         custom_label: account.custom_label,
         plan_label: account.plan_label,
+        workspace_id: account.workspace_id,
+        workspace_name: account.workspace_name,
         environment: account.environment,
         is_active,
         created_at: account.created_at,
@@ -1003,6 +1011,8 @@ fn openai_account_view(account: AccountView) -> ProviderAccountView {
         name: account.name,
         custom_label: account.custom_label,
         plan_label: account.plan_label,
+        workspace_id: account.workspace_id,
+        workspace_name: account.workspace_name,
         environment: account.environment,
         is_active: account.is_active,
         created_at: account.created_at,
@@ -1196,8 +1206,7 @@ mod tests {
             identity: DisplayIdentity {
                 email: format!("{subject}@example.com"),
                 subject: Some(subject.into()),
-                name: None,
-                plan_label: None,
+                ..Default::default()
             },
             snapshot: SnapshotBlob {
                 schema_version: crate::model::SNAPSHOT_SCHEMA_VERSION,
@@ -2001,6 +2010,8 @@ mod tests {
                 subject: Some("claude-subject".to_owned()),
                 name: None,
                 plan_label: None,
+                workspace_id: None,
+                workspace_name: None,
             },
             secret_key: "test".to_owned(),
             created_at: time::OffsetDateTime::UNIX_EPOCH,
@@ -2032,6 +2043,8 @@ mod tests {
                 subject: Some("sub-1".to_owned()),
                 name: None,
                 plan_label: None,
+                workspace_id: None,
+                workspace_name: None,
             },
             secret_key: "test".to_owned(),
             created_at: time::OffsetDateTime::UNIX_EPOCH,
@@ -2140,14 +2153,12 @@ mod tests {
         let live_matching = DisplayIdentity {
             email: "claude@example.com".to_owned(),
             subject: Some("sub-1".to_owned()),
-            name: None,
-            plan_label: None,
+            ..Default::default()
         };
         let live_other = DisplayIdentity {
             email: "other@example.com".to_owned(),
             subject: Some("sub-2".to_owned()),
-            name: None,
-            plan_label: None,
+            ..Default::default()
         };
         assert!(!should_attempt_refresh(
             &quarantined,

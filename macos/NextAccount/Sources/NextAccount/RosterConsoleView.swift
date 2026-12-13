@@ -33,8 +33,6 @@ struct RosterConsoleView: View {
             idealHeight: RosterSecondaryChrome.consoleHeight
         )
         .background(.background)
-        // Console-triggered failures (export/import/restore/refresh) must be
-        // visible where they happened, not only on the notch window (audit FLOW-2).
         .alert("Codex Roster", isPresented: Binding(
             get: { store.errorMessage != nil },
             set: { if !$0 { store.errorMessage = nil } }
@@ -148,23 +146,19 @@ struct RosterConsoleView: View {
 
 /// Opens/raises the console when Commands or other surfaces post `.openRosterConsole`.
 struct RosterConsoleOpenBridge: ViewModifier {
-    @Environment(\.openWindow) private var openWindow
-
     func body(content: Content) -> some View {
         content
             .onReceive(NotificationCenter.default.publisher(for: .openRosterConsole)) { notification in
                 if let raw = notification.object as? String,
                    let tab = RosterConsoleTab(rawValue: raw) {
-                    RosterConsoleSelection.shared.select(tab)
+                    RosterConsolePresenter.request(tab)
                 }
-                openWindow(id: RosterConsoleTab.windowID)
-                RosterWindowSurface.presentNamedWindow(id: RosterConsoleTab.windowID)
             }
             .onReceive(NotificationCenter.default.publisher(for: .exportBackup)) { _ in
-                RosterConsolePresenter.open(.exportBackup, using: openWindow)
+                RosterConsolePresenter.request(.exportBackup)
             }
             .onReceive(NotificationCenter.default.publisher(for: .importBackup)) { _ in
-                RosterConsolePresenter.open(.importBackup, using: openWindow)
+                RosterConsolePresenter.request(.importBackup)
             }
     }
 }

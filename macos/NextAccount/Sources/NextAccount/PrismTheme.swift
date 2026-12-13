@@ -50,6 +50,128 @@ enum PrismTheme {
     static var labelPrimary: Color { Color(nsColor: .labelColor) }
     static var labelSecondary: Color { Color(nsColor: .secondaryLabelColor) }
 
+    /// Adaptive foreground & surface tokens usable on both Dark and Light macOS popovers.
+    private static func adaptiveColor(light: NSColor, dark: NSColor) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [
+                .darkAqua, .vibrantDark,
+                .accessibilityHighContrastDarkAqua, .accessibilityHighContrastVibrantDark
+            ]) != nil
+            return isDark ? dark : light
+        })
+    }
+
+    static var popoverCardBackground: Color {
+        adaptiveColor(
+            light: NSColor(white: 1.0, alpha: 0.90),
+            dark: NSColor(white: 1.0, alpha: 0.08)
+        )
+    }
+
+    static var popoverCardActiveBackground: Color {
+        adaptiveColor(
+            light: NSColor(srgbRed: 0.93, green: 0.99, blue: 0.955, alpha: 0.96),
+            dark: NSColor(srgbRed: 0.16, green: 0.68, blue: 0.46, alpha: 0.14)
+        )
+    }
+
+    static var popoverCardHoverBackground: Color {
+        adaptiveColor(
+            light: NSColor(white: 1.0, alpha: 1.0),
+            dark: NSColor(white: 1.0, alpha: 0.12)
+        )
+    }
+
+    static var popoverHairline: Color {
+        adaptiveColor(
+            light: NSColor(white: 0.0, alpha: 0.085),
+            dark: NSColor(white: 1.0, alpha: 0.12)
+        )
+    }
+
+    static var popoverCardShadow: Color {
+        adaptiveColor(
+            light: NSColor(white: 0.0, alpha: 0.055),
+            dark: NSColor(white: 0.0, alpha: 0.24)
+        )
+    }
+
+    static var popoverSegmentTrack: Color {
+        adaptiveColor(
+            light: NSColor(white: 0.90, alpha: 0.88),
+            dark: NSColor(white: 1.0, alpha: 0.09)
+        )
+    }
+
+    static var popoverSegmentActive: Color {
+        adaptiveColor(
+            light: NSColor(white: 1.0, alpha: 0.96),
+            dark: NSColor(white: 1.0, alpha: 0.16)
+        )
+    }
+
+    static var popoverSegmentShadow: Color {
+        adaptiveColor(
+            light: NSColor(white: 0.0, alpha: 0.08),
+            dark: NSColor(white: 0.0, alpha: 0.28)
+        )
+    }
+
+    static var popoverSurfaceHover: Color {
+        adaptiveColor(
+            light: NSColor(white: 0.0, alpha: 0.085),
+            dark: NSColor(white: 1.0, alpha: 0.13)
+        )
+    }
+
+    static var popoverSwitchOff: Color {
+        adaptiveColor(
+            light: NSColor(white: 0.0, alpha: 0.16),
+            dark: NSColor(white: 1.0, alpha: 0.20)
+        )
+    }
+
+    static var popoverSurfaceQuiet: Color {
+        adaptiveColor(
+            light: NSColor(white: 1.0, alpha: 0.65),
+            dark: NSColor(white: 1.0, alpha: 0.045)
+        )
+    }
+    static var popoverSurfaceSoft: Color {
+        adaptiveColor(
+            light: NSColor(white: 0.0, alpha: 0.045),
+            dark: NSColor(white: 1.0, alpha: 0.075)
+        )
+    }
+    static var popoverSurfaceMuted: Color {
+        adaptiveColor(
+            light: NSColor(white: 0.0, alpha: 0.065),
+            dark: NSColor(white: 1.0, alpha: 0.10)
+        )
+    }
+    static var popoverSurfaceStrong: Color {
+        adaptiveColor(
+            light: NSColor(white: 0.0, alpha: 0.10),
+            dark: NSColor(white: 1.0, alpha: 0.14)
+        )
+    }
+    static var popoverBorderSubtle: Color { popoverHairline }
+    static var popoverBorderSoft: Color {
+        adaptiveColor(
+            light: NSColor(white: 0.0, alpha: 0.14),
+            dark: NSColor(white: 1.0, alpha: 0.18)
+        )
+    }
+    static var popoverBorderStrong: Color {
+        adaptiveColor(
+            light: NSColor(white: 0.0, alpha: 0.20),
+            dark: NSColor(white: 1.0, alpha: 0.26)
+        )
+    }
+    static var popoverTextPrimary: Color { Color(nsColor: .labelColor) }
+    static var popoverTextBright: Color { Color(nsColor: .labelColor).opacity(0.84) }
+    static var popoverTextSecondary: Color { Color(nsColor: .secondaryLabelColor) }
+
     static let textPrimary = Color.white.opacity(0.92)
     static let textBright = Color.white.opacity(0.68)
     static let textSecondary = Color.white.opacity(0.55)
@@ -71,8 +193,13 @@ enum PrismTheme {
     static let borderSubtle = Color.white.opacity(0.08)
     static let borderSoft = Color.white.opacity(0.15)
     static let borderStrong = Color.white.opacity(0.20)
-    static let trackFill = Color.primary.opacity(0.08)
-    static let trackSoft = Color.primary.opacity(0.07)
+    static var trackFill: Color {
+        adaptiveColor(
+            light: NSColor(white: 0.0, alpha: 0.085),
+            dark: NSColor(white: 1.0, alpha: 0.11)
+        )
+    }
+    static var trackSoft: Color { trackFill }
 
     /// Soft tinted chip fill / stroke for status pills.
     static func chipFill(_ tint: Color, opacity: Double = 0.18) -> Color { tint.opacity(opacity) }
@@ -124,6 +251,27 @@ enum PrismTheme {
         if p >= 80 { return emerald }
         if p >= 20 { return amber }
         return ruby
+    }
+
+    /// Higher-contrast text/badge tints so remaining percentages stay crisp in Light Mode.
+    static func quotaTextTint(percent: Int?) -> Color {
+        guard let p = percent else { return popoverTextSecondary }
+        if p >= 80 {
+            return adaptiveColor(
+                light: NSColor(srgbRed: 0.05, green: 0.49, blue: 0.27, alpha: 1.0),
+                dark: NSColor(red: 0.20, green: 0.83, blue: 0.60, alpha: 1.0)
+            )
+        }
+        if p >= 20 {
+            return adaptiveColor(
+                light: NSColor(srgbRed: 0.72, green: 0.37, blue: 0.00, alpha: 1.0),
+                dark: NSColor(red: 0.98, green: 0.68, blue: 0.22, alpha: 1.0)
+            )
+        }
+        return adaptiveColor(
+            light: NSColor(srgbRed: 0.78, green: 0.16, blue: 0.16, alpha: 1.0),
+            dark: NSColor(red: 0.94, green: 0.36, blue: 0.36, alpha: 1.0)
+        )
     }
 
     static func quotaGradient(percent: Int?) -> LinearGradient {
@@ -185,8 +333,6 @@ enum PrismTheme {
     // MARK: - Glass Materials & Specular Rim Light
     static let darkBackground = Color(red: 0.06, green: 0.07, blue: 0.10)
     static let lightBackground = Color(red: 0.95, green: 0.96, blue: 0.98)
-    /// Notch shell fill (matches physical-camera backdrop)
-    static let notchShell = Color(red: 0.08, green: 0.09, blue: 0.12)
 
     static var rimStroke: LinearGradient {
         LinearGradient(
@@ -295,7 +441,7 @@ extension View {
 /// Compact iPhone-style switch — macOS `.switch` + `.tint` stays grey on mini controls.
 struct PrismGreenSwitchToggleStyle: ToggleStyle {
     var onColor: Color = PrismTheme.emerald
-    var offColor: Color = Color.white.opacity(0.18)
+    var offColor: Color = PrismTheme.popoverSwitchOff
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
@@ -328,5 +474,17 @@ struct PrismGreenSwitchToggleStyle: ToggleStyle {
                 ? Text(AppLanguage.text("Bật", "On"))
                 : Text(AppLanguage.text("Tắt", "Off"))
         )
+    }
+}
+
+/// Crisp tactile press feedback (`scaleEffect(0.97)`) without sluggish springs.
+struct TactilePillButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1.0)
+            .opacity(configuration.isPressed ? 0.92 : 1.0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }

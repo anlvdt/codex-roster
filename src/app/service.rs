@@ -46,10 +46,10 @@ where
     pub fn status(&self) -> Result<StatusOutput> {
         let saved_accounts = self.repository.list_accounts(&self.env.kind)?;
         let live = codex::try_read_live_auth_bundle(&self.env)?;
-        let current_saved_id = live
-            .as_ref()
-            .and_then(|bundle| match_saved_account(&saved_accounts, &bundle.identity))
-            .map(|account| account.id);
+        let current_saved_id = live.as_ref().and_then(|bundle| {
+            self.repository
+                .find_matching_account(&saved_accounts, &bundle.identity)
+        });
         let codex_model = codex::read_configured_model(&self.env.codex_root);
         let process_warnings = crate::process::detect_running_codex_processes();
         let activity = crate::codex_activity::summarize(&self.env.codex_root, &process_warnings);
@@ -947,12 +947,19 @@ where
     }
 
     pub fn list(&self) -> Result<ListOutput> {
+        if self
+            .repository
+            .needs_workspace_metadata_backfill(&self.env.kind)
+            && let Ok(_operation_lock) = OperationLock::acquire(&self.env.app_data_dir)
+        {
+            let _ = self.repository.backfill_workspace_metadata(&self.env.kind);
+        }
         let accounts = self.repository.list_accounts(&self.env.kind)?;
         let live = codex::try_read_live_auth_bundle(&self.env)?;
-        let active_id = live
-            .as_ref()
-            .and_then(|bundle| match_saved_account(&accounts, &bundle.identity))
-            .map(|account| account.id);
+        let active_id = live.as_ref().and_then(|bundle| {
+            self.repository
+                .find_matching_account(&accounts, &bundle.identity)
+        });
         Ok(ListOutput {
             environment: self.env.kind.clone(),
             accounts: accounts
@@ -1130,8 +1137,7 @@ where
         environment: &crate::model::EnvironmentKind,
         identity: &DisplayIdentity,
     ) -> Result<()> {
-        let accounts = repository.list_accounts(environment)?;
-        if match_saved_account(&accounts, identity).is_some() {
+        if repository.has_matching_account(environment, identity)? {
             anyhow::bail!("Tài khoản đã có trong danh bạ / Account already in roster");
         }
         Ok(())
@@ -1242,10 +1248,10 @@ where
         if let Some(expected_active_id) = expected_active_id {
             let accounts = self.repository.list_accounts(&self.env.kind)?;
             let live = codex::try_read_live_auth_bundle(&self.env)?;
-            let active_id = live
-                .as_ref()
-                .and_then(|bundle| match_saved_account(&accounts, &bundle.identity))
-                .map(|account| account.id);
+            let active_id = live.as_ref().and_then(|bundle| {
+                self.repository
+                    .find_matching_account(&accounts, &bundle.identity)
+            });
             if active_id != Some(expected_active_id) {
                 anyhow::bail!("automatic switch was superseded because the active account changed");
             }
@@ -1345,7 +1351,9 @@ where
             return Ok(None);
         };
         let accounts = self.repository.list_accounts(&self.env.kind)?;
-        Ok(match_saved_account(&accounts, &live.identity).map(|account| account.id))
+        Ok(self
+            .repository
+            .find_matching_account(&accounts, &live.identity))
     }
 
     fn refresh_current_saved_account_before_activation(&self) -> Result<Option<Uuid>> {
@@ -1827,8 +1835,10 @@ where
             return Ok(false);
         };
         let accounts = self.repository.list_accounts(&self.env.kind)?;
-        Ok(match_saved_account(&accounts, &live.identity)
-            .is_some_and(|account| account.id == account_id))
+        Ok(self
+            .repository
+            .find_matching_account(&accounts, &live.identity)
+            == Some(account_id))
     }
 
     fn record_usage_error_for_identity(&self, identity: &DisplayIdentity, error: &anyhow::Error) {
@@ -2767,6 +2777,7 @@ mod tests {
                     subject: Some("sub-1".to_owned()),
                     name: None,
                     plan_label: Some("Pro".to_owned()),
+                    ..Default::default()
                 },
                 &SnapshotBlob {
                     schema_version: 1,
@@ -2804,6 +2815,7 @@ mod tests {
                     subject: Some("sub-inactive".to_owned()),
                     name: None,
                     plan_label: Some("Plus".to_owned()),
+                    ..Default::default()
                 },
                 &SnapshotBlob {
                     schema_version: 1,
@@ -2936,6 +2948,7 @@ mod tests {
                     subject: Some("sub-deferred".to_owned()),
                     name: None,
                     plan_label: Some("Plus".to_owned()),
+                    ..Default::default()
                 },
                 &SnapshotBlob {
                     schema_version: 1,
@@ -2976,6 +2989,7 @@ mod tests {
                 subject: Some("sub-deferred".to_owned()),
                 name: None,
                 plan_label: Some("Plus".to_owned()),
+                ..Default::default()
             },
             &SnapshotBlob {
                 schema_version: 1,
@@ -3247,6 +3261,8 @@ mod tests {
             name: None,
             custom_label: None,
             plan_label: plan.map(str::to_owned),
+            workspace_id: None,
+            workspace_name: None,
             environment: EnvironmentKind::Linux,
             is_active: false,
             created_at: now,
@@ -3300,6 +3316,8 @@ mod tests {
             name: None,
             custom_label: None,
             plan_label: Some(plan.to_owned()),
+            workspace_id: None,
+            workspace_name: None,
             environment: EnvironmentKind::Linux,
             is_active: false,
             created_at: now,
@@ -3651,6 +3669,8 @@ mod tests {
             name: None,
             custom_label: None,
             plan_label: plan.map(str::to_owned),
+            workspace_id: None,
+            workspace_name: None,
             environment: EnvironmentKind::Linux,
             is_active: false,
             created_at: OffsetDateTime::now_utc(),
@@ -3693,6 +3713,8 @@ mod tests {
             name: None,
             custom_label: None,
             plan_label: Some("Plus".to_owned()),
+            workspace_id: None,
+            workspace_name: None,
             environment: EnvironmentKind::Linux,
             is_active: false,
             created_at: now,
@@ -3771,6 +3793,8 @@ mod tests {
             name: None,
             custom_label: None,
             plan_label: roster.map(str::to_owned),
+            workspace_id: None,
+            workspace_name: None,
             environment: EnvironmentKind::Linux,
             is_active: false,
             created_at: now,
@@ -3946,6 +3970,8 @@ mod tests {
             name: None,
             custom_label: None,
             plan_label: Some(plan.to_owned()),
+            workspace_id: None,
+            workspace_name: None,
             environment: EnvironmentKind::Linux,
             is_active: false,
             created_at: now,
@@ -3996,6 +4022,8 @@ mod tests {
             name: None,
             custom_label: None,
             plan_label: Some(plan.to_owned()),
+            workspace_id: None,
+            workspace_name: None,
             environment: EnvironmentKind::Linux,
             is_active: active,
             created_at: now,
@@ -4074,6 +4102,8 @@ mod tests {
             name: None,
             custom_label: None,
             plan_label: Some("Pro".to_owned()),
+            workspace_id: None,
+            workspace_name: None,
             environment: EnvironmentKind::Linux,
             is_active: false,
             created_at: now,
@@ -4206,6 +4236,7 @@ mod tests {
                 subject: Some(format!("sub-{email}")),
                 name: None,
                 plan_label: Some("Pro".to_owned()),
+                ..Default::default()
             };
             let saved = repo
                 .save_snapshot(
@@ -4280,6 +4311,7 @@ mod tests {
                 subject: Some(format!("sub-{email}")),
                 name: None,
                 plan_label: Some("Pro".to_owned()),
+                ..Default::default()
             };
             let saved = repo
                 .save_snapshot(
@@ -4387,6 +4419,7 @@ mod tests {
             subject: Some("sub-apply".to_owned()),
             name: None,
             plan_label: Some("Pro".to_owned()),
+            ..Default::default()
         };
         let exhausted_usage = |fetched_at: OffsetDateTime| AccountUsageView {
             primary_window_kind: None,
@@ -4790,6 +4823,8 @@ mod tests {
             name: None,
             custom_label: None,
             plan_label: Some("Pro".to_owned()),
+            workspace_id: None,
+            workspace_name: None,
             environment: EnvironmentKind::Linux,
             is_active: false,
             created_at: now,
@@ -4878,6 +4913,8 @@ mod tests {
             name: None,
             custom_label: None,
             plan_label: Some("Pro".to_owned()),
+            workspace_id: None,
+            workspace_name: None,
             environment: EnvironmentKind::Linux,
             is_active: false,
             created_at: now,
@@ -4970,6 +5007,8 @@ mod tests {
             name: None,
             custom_label: None,
             plan_label: Some(plan.to_owned()),
+            workspace_id: None,
+            workspace_name: None,
             environment: EnvironmentKind::Linux,
             is_active: active,
             created_at: now,
@@ -5050,6 +5089,8 @@ mod tests {
                 name: None,
                 custom_label: None,
                 plan_label: Some(plan.to_owned()),
+                workspace_id: None,
+                workspace_name: None,
                 environment: EnvironmentKind::Linux,
                 is_active: active,
                 created_at: now,
@@ -5282,6 +5323,7 @@ mod tests {
                 subject: Some("sub-1".to_owned()),
                 name: None,
                 plan_label: Some("Pro".to_owned()),
+                ..Default::default()
             },
             &SnapshotBlob {
                 schema_version: 1,
@@ -5314,6 +5356,7 @@ mod tests {
                     subject: Some("sub-1".to_owned()),
                     name: None,
                     plan_label: Some("Pro".to_owned()),
+                    ..Default::default()
                 },
                 &SnapshotBlob {
                     schema_version: 1,
@@ -5330,6 +5373,7 @@ mod tests {
                 subject: Some("sub-1".to_owned()),
                 name: None,
                 plan_label: Some("Pro".to_owned()),
+                ..Default::default()
             },
             &SnapshotBlob {
                 schema_version: 1,
@@ -5387,6 +5431,7 @@ mod tests {
             subject: Some("sub-1".to_owned()),
             name: None,
             plan_label: Some("Pro".to_owned()),
+            ..Default::default()
         };
         let snapshot = SnapshotBlob {
             schema_version: 1,
@@ -5445,24 +5490,28 @@ mod tests {
             subject: Some("sub-1".to_owned()),
             name: Some("Tester".to_owned()),
             plan_label: Some("Pro".to_owned()),
+            ..Default::default()
         };
         let missing_subject = DisplayIdentity {
             email: "person@example.com".to_owned(),
             subject: None,
             name: Some("Tester".to_owned()),
             plan_label: Some("Pro".to_owned()),
+            ..Default::default()
         };
         let wrong_subject = DisplayIdentity {
             email: "person@example.com".to_owned(),
             subject: Some("sub-2".to_owned()),
             name: Some("Tester".to_owned()),
             plan_label: Some("Pro".to_owned()),
+            ..Default::default()
         };
         let matching_subject = DisplayIdentity {
             email: "other@example.com".to_owned(),
             subject: Some("sub-1".to_owned()),
             name: Some("Tester".to_owned()),
             plan_label: Some("Pro".to_owned()),
+            ..Default::default()
         };
         assert!(!subject_bound_identity_matches(&expected, &missing_subject));
         assert!(!subject_bound_identity_matches(&expected, &wrong_subject));
@@ -5495,6 +5544,7 @@ mod tests {
                     subject: Some("sub-1".to_owned()),
                     name: Some("Before".to_owned()),
                     plan_label: Some("Pro".to_owned()),
+                    ..Default::default()
                 },
                 &SnapshotBlob {
                     schema_version: 1,
@@ -5664,6 +5714,7 @@ mod tests {
                     subject: Some("sub-expected".to_owned()),
                     name: Some("Expected".to_owned()),
                     plan_label: Some("Pro".to_owned()),
+                    ..Default::default()
                 },
                 &SnapshotBlob {
                     schema_version: 1,
@@ -5717,6 +5768,7 @@ mod tests {
                     subject: None,
                     name: Some("Old".to_owned()),
                     plan_label: Some("Pro".to_owned()),
+                    ..Default::default()
                 },
                 &SnapshotBlob {
                     schema_version: 1,
@@ -5741,5 +5793,179 @@ mod tests {
         let output = app.activate(saved.id).expect("activate");
         assert_eq!(output.account.email, "new@example.com");
         assert_eq!(output.account.subject.as_deref(), Some("sub-new"));
+    }
+
+    fn workspace_auth_json(
+        email: &str,
+        subject: &str,
+        plan: &str,
+        account_id: &str,
+        workspace_name: &str,
+    ) -> String {
+        use base64::Engine;
+        let payload = serde_json::json!({
+            "email": email,
+            "sub": subject,
+            "name": "Member",
+            "https://api.openai.com/auth": {
+                "chatgpt_plan_type": plan,
+                "chatgpt_account_id": account_id,
+                "organizations": [
+                    {"id": account_id, "title": workspace_name, "is_default": true}
+                ]
+            }
+        });
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
+        let body = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string());
+        serde_json::json!({
+            "tokens": {
+                "id_token": format!("{header}.{body}."),
+                "access_token": format!("access-{account_id}"),
+                "refresh_token": format!("refresh-{account_id}"),
+                "account_id": account_id
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn import_allows_distinct_business_workspace_for_same_email_and_rejects_same_workspace() {
+        let temp = tempdir().expect("tempdir");
+        let env = AppEnv {
+            kind: EnvironmentKind::Macos,
+            home_dir: temp.path().to_path_buf(),
+            codex_root: temp.path().join(".codex"),
+            app_data_dir: temp.path().join("app"),
+        };
+        std::fs::create_dir_all(&env.codex_root).expect("codex root");
+        let repo = SnapshotRepository::new(&env.app_data_dir, MemorySecretStore::default());
+        let app = App::new(env.clone(), repo);
+
+        // Seed a legacy Personal row whose metadata lacks workspace_id, while
+        // its snapshot carries `ws-personal`.
+        let personal_json = workspace_auth_json(
+            "member@example.invalid",
+            "sub-shared",
+            "plus",
+            "ws-personal",
+            "Personal",
+        );
+        let (_, personal_snapshot) =
+            crate::codex::snapshot_from_auth_json(personal_json.as_bytes()).expect("personal snap");
+        let legacy_personal_identity = DisplayIdentity {
+            email: "member@example.invalid".to_owned(),
+            subject: Some("sub-shared".to_owned()),
+            name: Some("Member".to_owned()),
+            plan_label: Some("Plus".to_owned()),
+            workspace_id: None,
+            workspace_name: None,
+        };
+        app.repository
+            .save_snapshot(&env.kind, &legacy_personal_identity, &personal_snapshot)
+            .expect("save legacy personal");
+
+        let business_path = temp.path().join("business-auth.json");
+        std::fs::write(
+            &business_path,
+            workspace_auth_json(
+                "member@example.invalid",
+                "sub-shared",
+                "business",
+                "ws-business-1",
+                "Acme Corp",
+            ),
+        )
+        .expect("write business auth");
+
+        let imported = app
+            .import_accounts_from_json(&business_path, None)
+            .expect("business workspace should import separately from personal");
+        assert_eq!(imported.created, 1);
+        assert_eq!(
+            imported.accounts[0].workspace_id.as_deref(),
+            Some("ws-business-1")
+        );
+        assert_eq!(
+            imported.accounts[0].workspace_name.as_deref(),
+            Some("Acme Corp")
+        );
+        assert_eq!(imported.accounts[0].plan_label.as_deref(), Some("Business"));
+
+        // Importing the exact same Business workspace again must still be rejected.
+        assert!(app.import_accounts_from_json(&business_path, None).is_err());
+
+        let accounts = app.list().expect("list").accounts;
+        assert_eq!(accounts.len(), 2);
+        let personal_row = accounts
+            .iter()
+            .find(|a| a.plan_label.as_deref() == Some("Plus"))
+            .expect("personal row");
+        assert_eq!(personal_row.workspace_id.as_deref(), Some("ws-personal"));
+    }
+
+    #[test]
+    fn list_backfills_legacy_workspace_id_plan_and_name_from_snapshot() {
+        let temp = tempdir().expect("tempdir");
+        let env = AppEnv {
+            kind: EnvironmentKind::Macos,
+            home_dir: temp.path().to_path_buf(),
+            codex_root: temp.path().join(".codex"),
+            app_data_dir: temp.path().join("app"),
+        };
+        std::fs::create_dir_all(&env.codex_root).expect("codex root");
+        let repo = SnapshotRepository::new(&env.app_data_dir, MemorySecretStore::default());
+        let app = App::new(env.clone(), repo);
+
+        let business_json = workspace_auth_json(
+            "member@example.invalid",
+            "sub-shared",
+            "team",
+            "ws-team-legacy",
+            "Legacy Team",
+        );
+        let (_, team_snap) =
+            crate::codex::snapshot_from_auth_json(business_json.as_bytes()).expect("team snap");
+        let legacy_identity = DisplayIdentity {
+            email: "member@example.invalid".to_owned(),
+            subject: Some("sub-shared".to_owned()),
+            name: Some("Member".to_owned()),
+            plan_label: None,
+            workspace_id: None,
+            workspace_name: None,
+        };
+        app.repository
+            .save_snapshot(&env.kind, &legacy_identity, &team_snap)
+            .expect("save legacy row");
+
+        let listed = app.list().expect("list backfills metadata");
+        assert_eq!(listed.accounts.len(), 1);
+        assert_eq!(
+            listed.accounts[0].workspace_id.as_deref(),
+            Some("ws-team-legacy")
+        );
+        assert_eq!(
+            listed.accounts[0].workspace_name.as_deref(),
+            Some("Legacy Team")
+        );
+        assert_eq!(listed.accounts[0].plan_label.as_deref(), Some("Team"));
+
+        // Re-adding a Personal Free account with the same email succeeds separately.
+        let free_path = temp.path().join("free-auth.json");
+        std::fs::write(
+            &free_path,
+            workspace_auth_json(
+                "member@example.invalid",
+                "sub-shared",
+                "free",
+                "ws-free-new",
+                "Personal",
+            ),
+        )
+        .expect("write free auth");
+        let imported = app
+            .import_accounts_from_json(&free_path, None)
+            .expect("free account imports separately from team");
+        assert_eq!(imported.created, 1);
+        assert_eq!(app.list().expect("list").accounts.len(), 2);
     }
 }

@@ -1,13 +1,25 @@
 import SwiftUI
 
-/// Both the native host and the switchboard measure this exact displayed set.
-struct NotchDisplayedRoster {
+/// Displayed account slice for the menu-bar popover switchboard.
+struct MenuBarDisplayedRoster {
     let accounts: [SavedAccount]
     let sectionCounts: [Int]
 
-    init(accounts: [SavedAccount], filter: RosterListFilter) {
-        self.accounts = accounts.filter { filter.matches($0) }
-        sectionCounts = NotchRosterLayout.planSectionAccountCounts(from: self.accounts)
+    init(accounts: [SavedAccount], filter: RosterListFilter, searchQuery: String = "") {
+        let base = accounts.filter { filter.matches($0) }
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.isEmpty {
+            self.accounts = base
+        } else {
+            self.accounts = base.filter { account in
+                account.displayName.lowercased().contains(trimmed)
+                    || account.email.lowercased().contains(trimmed)
+                    || (account.planLabel?.lowercased().contains(trimmed) ?? false)
+                    || (account.workspaceName?.lowercased().contains(trimmed) ?? false)
+                    || (account.customLabel?.lowercased().contains(trimmed) ?? false)
+            }
+        }
+        sectionCounts = MenuBarRosterLayout.planSectionAccountCounts(from: self.accounts)
     }
 }
 
@@ -26,22 +38,23 @@ enum RosterUpdateMenuAction: Equatable {
     }
 }
 
-/// Panoramic Notch Console for Codex Roster (`NotchRosterLayout.deckWidth` × dynamic height).
-/// Frames the MacBook camera notch; dense upper strip + 2-column roster switchboard.
+/// Native macOS Menu Bar Popover Deck for Codex Roster.
+/// Adaptive Light/Dark surface: compact 1-column (480pt) or expanded 2-column (780pt).
 struct PrismQuickSwitchDeck: View {
-    var notchNavigationWidth: CGFloat = 156
     @Binding var rosterFilter: RosterListFilter
     @EnvironmentObject private var store: AccountStore
     @EnvironmentObject private var language: LanguageStore
     @EnvironmentObject private var updater: GitHubUpdater
     @Environment(\.openURL) private var openURL
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @AppStorage("codex_roster_notch_pinned_live") private var isPinnedLive = false
-    /// Update waiting for an explicit confirmation (audit IA-4).
+    @AppStorage("codex_roster_menubar_pinned_live") private var isPinnedLive = false
+    @AppStorage(MenuBarRosterLayout.rosterExpandedKey) private var isRosterExpanded = false
     @State private var pendingUpdateInstall: GitHubUpdater.Update?
-    @AppStorage(NotchRosterLayout.rosterExpandedKey) private var isRosterExpanded = false
+    @State private var justSwitchedID: UUID? = nil
+    @State private var isSearchVisible = false
+    @State private var searchQuery = ""
+    @FocusState private var isSearchFocused: Bool
 
     var openSettings: () -> Void = {}
     var openOperations: () -> Void = {}
@@ -52,11 +65,9 @@ struct PrismQuickSwitchDeck: View {
     var openEditAccount: (SavedAccount) -> Void = { _ in }
     var openAbout: () -> Void = {}
 
-    @State private var justSwitchedID: UUID? = nil
-
-    /// Forecast vs. reset deadline for the active 5-hour window.
     private var quotaRunway: QuotaRunway? {
         guard let forecast = store.quotaForecast?.fiveHour,
+              forecast.confidence != "low",
               let timeToEmpty = forecast.timeToEmptyMinutes,
               let resetAt = activeAccount?.usage?.fiveHour?.resetAt.value
         else { return nil }
@@ -69,44 +80,56 @@ struct PrismQuickSwitchDeck: View {
         )
     }
 
-    /// One-line burn estimate for the active account, when the forecast has
-    /// enough samples to say something. Vietnamese/English follows the UI.
     private var quotaForecastLine: String? {
         guard let forecast = store.quotaForecast else { return nil }
         let vietnamese = language.language == .vietnamese
-        return forecast.fiveHour?.summary(vietnamese: vietnamese)
-            ?? forecast.weekly?.summary(vietnamese: vietnamese)
+        let five = forecast.fiveHour.flatMap {
+            $0.confidence == "low" ? nil : $0.summary(vietnamese: vietnamese)
+        }
+        let week = forecast.weekly.flatMap {
+            $0.confidence == "low" ? nil : $0.summary(vietnamese: vietnamese)
+        }
+        return five ?? week
     }
 
     private var activeAccount: SavedAccount? {
         store.accounts.first { $0.isActive && !$0.archived }
     }
 
+    private var activeSearchQuery: String {
+        isSearchVisible ? searchQuery : ""
+    }
+
     private var filteredAccounts: [SavedAccount] {
-        let matching = NotchDisplayedRoster(accounts: store.accounts, filter: rosterFilter).accounts
+        let matching = MenuBarDisplayedRoster(
+            accounts: store.accounts,
+            filter: rosterFilter,
+            searchQuery: activeSearchQuery
+        ).accounts
         return store.sortedAccounts(matching)
     }
 
     private var rosterSectionCounts: [Int] {
-        NotchDisplayedRoster(accounts: store.accounts, filter: rosterFilter).sectionCounts
+        MenuBarDisplayedRoster(
+            accounts: store.accounts,
+            filter: rosterFilter,
+            searchQuery: activeSearchQuery
+        ).sectionCounts
     }
 
     private var rosterColumnCount: Int {
-        NotchRosterLayout.columnCount(
-            sectionCounts: rosterSectionCounts,
-            expanded: isRosterExpanded
-        )
+        MenuBarRosterLayout.columnCount(expanded: isRosterExpanded)
     }
 
     private var rosterGridHeight: CGFloat {
-        NotchRosterLayout.rosterGridHeight(
+        MenuBarRosterLayout.rosterGridHeight(
             sectionCounts: rosterSectionCounts,
             expanded: isRosterExpanded
         )
     }
 
     private var rosterNeedsScroll: Bool {
-        NotchRosterLayout.needsRosterScroll(
+        MenuBarRosterLayout.needsRosterScroll(
             sectionCounts: rosterSectionCounts,
             expanded: isRosterExpanded
         )
@@ -114,7 +137,7 @@ struct PrismQuickSwitchDeck: View {
 
     private var orderedRosterAccounts: [SavedAccount] {
         let grouped = Dictionary(grouping: filteredAccounts, by: \.planGroupKey)
-        return ["pro", "plus", "team", "edu", "other", "free"].flatMap {
+        return ["pro", "plus", "business", "team", "enterprise", "edu", "other", "free"].flatMap {
             store.sortedAccounts(grouped[$0] ?? [])
         }
     }
@@ -123,8 +146,6 @@ struct PrismQuickSwitchDeck: View {
         var map: [UUID: Int] = [:]
         var nextShortcut = 1
         for account in orderedRosterAccounts {
-            // Shortcuts only for accounts that can actually be switched to —
-            // usable quota or a redeemable banked reset (not exhausted-only).
             let canSwitch = account.isUsableForSwitch || account.restingHasBankedReset
             if !account.archived && !account.isActive && canSwitch && !account.requiresLogin && !account.usageErrorBlocksActivation {
                 if nextShortcut <= 9 {
@@ -136,7 +157,6 @@ struct PrismQuickSwitchDeck: View {
         return map
     }
 
-    /// Auto-switch "Ready → X" candidates must be usable — not merely unblocked.
     private var readyCandidates: [SavedAccount] {
         store.sortedAccounts(store.accounts.filter { $0.triage == .ready })
     }
@@ -150,41 +170,65 @@ struct PrismQuickSwitchDeck: View {
 
     private var hasNextActionCaption: Bool { nextActionCaption != nil }
 
+    private var deckWidth: CGFloat {
+        MenuBarRosterLayout.popoverWidth(expanded: isRosterExpanded)
+    }
+
     private var deckHeight: CGFloat {
-        NotchRosterLayout.deckHeight(
+        let searchExtra: CGFloat = isSearchVisible ? 34 : 0
+        return MenuBarRosterLayout.deckHeight(
             sectionCounts: rosterSectionCounts,
             expanded: isRosterExpanded,
-            hasNextActionCaption: hasNextActionCaption
-        )
+            hasNextActionCaption: hasNextActionCaption,
+            hasQuotaRunway: quotaRunway != nil
+        ) + searchExtra
+    }
+
+    private func toggleSearch() {
+        let show = !isSearchVisible
+        let update = {
+            isSearchVisible = show
+            if !show {
+                searchQuery = ""
+                isSearchFocused = false
+            }
+        }
+        if reduceMotion {
+            update()
+        } else {
+            withAnimation(PrismTheme.snapSpring, update)
+        }
+        if show {
+            DispatchQueue.main.async {
+                isSearchFocused = true
+            }
+        }
     }
 
     var body: some View {
-        VStack(spacing: NotchRosterLayout.deckSectionSpacing) {
-            // Upper Deck: Left Wing | Notch Clearance & Live Pin | Right Wing
-            upperDeckFramingNotch
+        VStack(spacing: MenuBarRosterLayout.deckSectionSpacing) {
+            activeAccountCard
+            automationAndTelemetryStrip
 
-            nextActionCaptionRow
+            if let caption = nextActionCaption {
+                nextActionCaptionRow(caption)
+                    .layoutPriority(1)
+            }
 
-            // Lower Deck: Full-width flexible account switchboard
             lowerSwitchboardDeck
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+
+            footerBar
+                .layoutPriority(1)
         }
-        .padding(.horizontal, NotchRosterLayout.deckHorizontalInset)
-        .padding(.top, NotchRosterLayout.deckTopInset)
-        .padding(.bottom, NotchRosterLayout.deckBottomInset)
-        .frame(
-            minWidth: NotchRosterLayout.deckWidth,
-            idealWidth: NotchRosterLayout.deckWidth,
-            maxWidth: NotchRosterLayout.deckWidth,
-            minHeight: deckHeight,
-            idealHeight: deckHeight,
-            maxHeight: deckHeight,
-            alignment: .top
-        )
+        .padding(.horizontal, MenuBarRosterLayout.deckHorizontalInset)
+        .padding(.top, MenuBarRosterLayout.deckTopInset)
+        .padding(.bottom, MenuBarRosterLayout.deckBottomInset)
+        .frame(width: deckWidth, height: deckHeight, alignment: .top)
         .animation(reduceMotion ? nil : PrismTheme.snapSpring, value: isRosterExpanded)
+        .animation(reduceMotion ? nil : PrismTheme.snapSpring, value: isSearchVisible)
         .animation(reduceMotion ? nil : PrismTheme.snapSpring, value: filteredAccounts.count)
         .animation(reduceMotion ? nil : PrismTheme.snapSpring, value: hasNextActionCaption)
-        .animation(reduceMotion ? nil : PrismTheme.snapSpring, value: rosterColumnCount)
         .confirmationDialog(
             language.text("Cài bản cập nhật?", "Install update?"),
             isPresented: Binding(
@@ -204,140 +248,126 @@ struct PrismQuickSwitchDeck: View {
                 "Codex Roster \(pendingUpdateInstall?.version ?? "") will be downloaded and replace the running app."
             ))
         }
-    }
-
-    /// Compact “what to do next” line — omitted when all-clear (no mid-deck gap;
-    /// deck height only grows when this row is present).
-    @ViewBuilder
-    private var nextActionCaptionRow: some View {
-        if let caption = nextActionCaption {
-            HStack(spacing: 6) {
-                Image(systemName: "arrow.turn.down.right")
-                    .font(PrismTheme.fontCaptionBold)
-                    .foregroundStyle(PrismTheme.accent)
-                Text(caption)
-                    .font(PrismTheme.fontCaption)
-                    .foregroundStyle(PrismTheme.textBright)
-                    .lineLimit(3)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(minHeight: NotchRosterLayout.nextActionCaptionHeight, alignment: .center)
-            .accessibilityLabel(language.text("Việc nên làm tiếp theo", "Next action"))
-            .accessibilityValue(caption)
+        .onAppear {
+            store.refreshResetOutlook(silently: true)
+            store.refreshResetTimeline(silently: true)
+            store.refreshResetJuice(silently: true)
         }
     }
 
-    // MARK: - Upper Deck (Live | Camera gap | Usage) — balanced heights, stretch to fill
-    private var upperDeckFramingNotch: some View {
-        let geometry = NotchGeometry.detect()
-        let centerGapWidth = max(geometry.cameraWidth, notchNavigationWidth)
-        return HStack(alignment: .top, spacing: 8) {
-            upperLeftWing
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-
-            // Camera clearance column — measured width on notch Macs so wings
-            // never sit under the housing; fixed comfort width on non-notch.
-            // Bottom-align with the side cards; Spacer inside keeps a notch gap.
-            upperCenterNotchGap(geometry: geometry)
-                .frame(width: centerGapWidth)
-                .frame(maxHeight: .infinity, alignment: .bottom)
-
-            upperRightWing
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        }
-        .frame(height: NotchRosterLayout.upperDeckHeight(for: geometry.inset))
-    }
-
-    // MARK: - Upper Left Wing (Active identity + compact dual quota)
-    private var upperLeftWing: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .center, spacing: 7) {
-                ZStack {
-                    Circle()
-                        .fill(PrismTheme.quotaTint(percent: activeAccount?.usage?.fiveHour?.displayRemainingPercent).opacity(0.18))
-                        .frame(width: 26, height: 26)
-                    Image(systemName: (activeAccount?.aiProvider ?? .openAI).icon)
-                        .font(PrismTheme.fontCaptionBold)
-                        .foregroundStyle(PrismTheme.quotaTint(percent: activeAccount?.usage?.fiveHour?.displayRemainingPercent))
-                }
+    // MARK: - 1. Active Account Header & Quota Card
+    private var activeAccountCard: some View {
+        let activePercent = activeAccount?.usage?.fiveHour?.displayRemainingPercent
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 9) {
+                Text(String((activeAccount?.displayName ?? "C").prefix(1)).uppercased())
+                    .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                    .foregroundStyle(PrismTheme.quotaTextTint(percent: activePercent))
+                    .frame(width: 32, height: 32)
+                    .background(Circle().fill(PrismTheme.quotaTint(percent: activePercent).opacity(0.16)))
 
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 5) {
                         Text(activeAccount?.displayName ?? language.text("Chưa chọn phiên", "No session"))
-                            .font(PrismTheme.fontHeadline)
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundStyle(PrismTheme.popoverTextPrimary)
                             .lineLimit(1)
                             .layoutPriority(1)
                         if hasIdentityChips {
                             identityChipsRow
                         }
-                        Spacer(minLength: 4)
-                        identityActionsRow
                     }
 
                     HStack(spacing: 4) {
                         Text(activeAccount?.email ?? "—")
-                            .font(PrismTheme.fontCaption)
+                            .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
-                            .minimumScaleFactor(0.85)
+                            .truncationMode(.middle)
                         if let email = activeAccount?.email, !email.isEmpty {
-                            CopyEmailButton(email: email, iconSize: 11)
+                            CopyEmailButton(email: email, iconSize: 10.5)
                         }
                     }
                 }
+
+                Spacer(minLength: 4)
+                headerActionsRow
             }
 
             PrismDualChamberGauge(
                 fiveHour: activeAccount?.usage?.fiveHour,
                 weekly: activeAccount?.usage?.weekly,
                 showLabels: true,
-                compact: true
+                compact: true,
+                primaryLabel: activeAccount?.usage?.primaryWindowLabel,
+                showsWeekly: activeAccount?.usage?.showsWeeklyWindow ?? true
             )
             .frame(maxWidth: .infinity, alignment: .leading)
-            // Age of the data behind those bars: without it a 12-minute-old
-            // reading looks as authoritative as a fresh one (audit QTA-1).
-            QuotaFreshnessLabel(fetchedAt: activeAccount?.usage?.fetchedAt?.value)
-            if let line = quotaForecastLine {
-                Text(line)
-                    .font(PrismTheme.fontCaption)
-                    .foregroundStyle(PrismTheme.labelSecondary)
-                    .lineLimit(1)
-                    .accessibilityLabel(line)
+
+            HStack(spacing: 8) {
+                QuotaFreshnessLabel(fetchedAt: activeAccount?.usage?.fetchedAt?.value)
+                Spacer(minLength: 4)
+                if let line = quotaForecastLine {
+                    Text(line)
+                        .font(PrismTheme.fontCaption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else if let outlook = store.resetOutlook {
+                    resetOutlookBadge(outlook)
+                }
             }
-            // "Will this window survive until it resets?" is the question the
-            // numbers alone do not answer (audit F wave 2).
+
             if let runway = quotaRunway {
                 QuotaRunwayBar(runway: runway)
             }
         }
-        .padding(8)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(PrismTheme.surfacePanel)
-                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(PrismTheme.surfaceFill, lineWidth: 0.8))
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(PrismTheme.popoverCardBackground)
+                .shadow(color: PrismTheme.popoverCardShadow, radius: 4, y: 1.5)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(PrismTheme.popoverHairline, lineWidth: 0.7)
+                )
         )
     }
 
     private var hasIdentityChips: Bool {
         let hasPlan = !(activeAccount?.planLabel ?? "").isEmpty
+        let hasWorkspace = activeAccount?.displayWorkspaceBadge != nil
         let hasBanked = (activeAccount?.bankedResetCount ?? 0) > 0
         let hasLuna = activeAccount?.hasLunaReserve == true
-        return hasPlan || hasBanked || hasLuna
+        return hasPlan || hasWorkspace || hasBanked || hasLuna
     }
 
     private var identityChipsRow: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             if let plan = activeAccount?.planLabel, !plan.isEmpty {
                 Text(plan.uppercased())
                     .font(PrismTheme.fontChip)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 2)
-                    .background(Capsule().fill(PrismTheme.chipFill(PrismTheme.accent, opacity: 0.15)))
+                    .background(Capsule().fill(PrismTheme.chipFill(PrismTheme.accent, opacity: 0.16)))
                     .foregroundStyle(PrismTheme.accent)
                     .fixedSize()
+            }
+
+            if let workspace = activeAccount?.displayWorkspaceBadge {
+                HStack(spacing: 2.5) {
+                    Image(systemName: "building.2")
+                        .font(PrismTheme.fontChipIcon)
+                    Text(workspace)
+                        .font(PrismTheme.fontChip)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(PrismTheme.chipFill(PrismTheme.statusOK, opacity: 0.15)))
+                .foregroundStyle(PrismTheme.statusOK)
+                .fixedSize()
             }
 
             if let banked = activeAccount?.bankedResetCount, banked > 0 {
@@ -358,7 +388,7 @@ struct PrismQuickSwitchDeck: View {
                         .font(PrismTheme.fontChipIcon)
                     Text(isLunaActive
                         ? language.text("Luna bật", "Luna on")
-                        : language.text("Luna", "Luna"))
+                        : "Luna")
                         .font(PrismTheme.fontChip)
                 }
                 .padding(.horizontal, 5)
@@ -366,129 +396,236 @@ struct PrismQuickSwitchDeck: View {
                 .background(Capsule().fill(PrismTheme.chipFill(PrismTheme.autoSwitch)))
                 .foregroundStyle(PrismTheme.autoSwitch)
                 .fixedSize()
-                .help(language.text(
-                    isLunaActive ? "Codex đang chạy bằng Luna Reserve (gpt-5.6-luna)" : "Tài khoản có Luna Reserve sẵn sàng sử dụng",
-                    isLunaActive ? "Codex is running on Luna Reserve (gpt-5.6-luna)" : "Luna Reserve is available for this account"
-                ))
             }
-
-            Spacer(minLength: 0)
         }
         .fixedSize(horizontal: true, vertical: false)
     }
 
-    private var identityActionsRow: some View {
-        HStack(spacing: 4) {
+    private var headerActionsRow: some View {
+        HStack(spacing: 5) {
             if let active = activeAccount, active.hasLunaReserve && !store.isLunaReserveActive(for: active) {
-                Button {
-                    PrismTheme.triggerHaptic()
+                toolbarIconButton(
+                    systemName: "moon.stars.fill",
+                    active: false,
+                    help: language.text("Bật Luna Reserve (gpt-5.6-luna)", "Enable Luna Reserve (gpt-5.6-luna)")
+                ) {
                     store.enableLunaReserve(active)
-                } label: {
-                    Image(systemName: "moon.stars.fill")
-                        .font(PrismTheme.fontCaptionBold)
-                        .foregroundStyle(PrismTheme.autoSwitch)
-                        .frame(width: 22, height: 22)
-                        .background(Circle().fill(PrismTheme.chipFill(PrismTheme.autoSwitch)))
                 }
-                .buttonStyle(.plain)
-                .pointingHandCursor()
-                .help(language.text(
-                    "Bật Luna Reserve (gpt-5.6-luna)",
-                    "Enable Luna Reserve (gpt-5.6-luna)"
-                ))
             }
 
-            Button {
-                PrismTheme.triggerHaptic()
-                store.resyncChatGPTDesktop()
-            } label: {
-                Group {
-                    if store.isWorking || store.isBusyForActions {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(PrismTheme.fontCaptionBold)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .frame(width: 22, height: 22)
-                .background(Circle().fill(PrismTheme.surfaceFill))
+            toolbarIconButton(
+                systemName: "plus",
+                active: false,
+                help: language.text("Thêm tài khoản (⌘⇧N)", "Add accounts (⌘⇧N)"),
+                tint: PrismTheme.accent
+            ) {
+                openAddAccountFlow()
             }
-            .buttonStyle(.plain)
-            .pointingHandCursor()
-            .help(language.text(
-                "Mở lại ChatGPT Desktop để đồng bộ phiên",
-                "Relaunch ChatGPT Desktop to resync session"
-            ))
+            .keyboardShortcut("n", modifiers: [.command, .shift])
+
+            toolbarIconButton(
+                systemName: "arrow.clockwise",
+                active: false,
+                help: language.text(
+                    "Làm mới tất cả quota tài khoản (chỉ access token)",
+                    "Refresh all account quotas (access token only)"
+                ),
+                busy: store.isBusyForActions,
+                disabled: store.isBusyForActions || store.accounts.isEmpty
+            ) {
+                store.refreshUsage(scope: .allSaved)
+                store.refreshTokenUsage(silently: true)
+                store.refreshQuotaHistory(silently: true)
+                store.refreshResetOutlook(silently: true)
+                store.refreshResetTimeline(silently: true)
+                store.refreshResetJuice(silently: true)
+                store.refreshOpenAIStatus(silently: true)
+            }
+
+            moreActionsMenu
         }
         .fixedSize()
     }
 
-    // MARK: - Upper Center Notch Gap (flush with wing bottoms, clear of camera)
-    private func upperCenterNotchGap(geometry: NotchGeometry) -> some View {
-        VStack(spacing: 0) {
-            // Keep the cluster clear of the camera while letting it sit on the
-            // same bottom edge as the left/right cards.
-            Spacer(minLength: NotchRosterLayout.centerControlsTopInset(notchInset: geometry.inset))
-
-            VStack(spacing: 10) {
-                VStack(spacing: 0) {
-                    VStack(spacing: 8) {
-                        automationToggleRow(
-                            icon: "bolt.shield.fill",
-                            title: language.text("Tự chuyển", "Auto-switch"),
-                            isOn: store.autoSwitchWhenExhausted,
-                            activeColor: PrismTheme.autoSwitch,
-                            help: language.text(
-                                "Hết quota → đổi tài khoản usable và mở lại Desktop",
-                                "When quota runs out → switch to a usable account and relaunch Desktop"
-                            ),
-                            disabled: store.isBusyForActions || store.isCheckingAutoSwitch
-                        ) { store.setAutoSwitchWhenExhausted($0) }
-
-                        automationToggleRow(
-                            icon: "arrow.uturn.backward.circle.fill",
-                            title: language.text("Tự tiếp tục", "Auto-resume"),
-                            isOn: store.autoResumeSession,
-                            activeColor: PrismTheme.accent,
-                            help: language.text(
-                                "Sau đổi tài khoản hoặc quota phục hồi: chỉ tiếp tục thread có lỗi usage-limit đã xác nhận trong ~6 giờ; bỏ qua thread đang chạy.",
-                                "After account switch or quota recovery: continue only confirmed usage-limit threads within ~6 hours; skip running threads."
-                            ),
-                            disabled: store.isBusyForActions
-                        ) { store.setAutoResumeSession($0) }
-                    }
-
-                    Text(autoSwitchStatusCaption)
-                        .font(PrismTheme.fontChip)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.center)
-                        .minimumScaleFactor(0.9)
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 8)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 10)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(PrismTheme.surfaceDim)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(
-                                    store.autoSwitchWhenExhausted || store.autoResumeSession
-                                        ? PrismTheme.violet.opacity(0.35)
-                                        : PrismTheme.surfaceFill,
-                                    lineWidth: 0.8
-                                )
-                        )
+    private var moreActionsMenu: some View {
+        Menu {
+            Button {
+                openAddAccountFlow()
+            } label: {
+                Label(
+                    language.text("Thêm tài khoản…", "Add accounts…"),
+                    systemImage: "person.badge.plus"
                 )
             }
+            Button {
+                store.refreshUsage(scope: .allSaved)
+            } label: {
+                Label(
+                    language.text("Làm mới tất cả quota", "Refresh all quotas"),
+                    systemImage: "arrow.clockwise"
+                )
+            }
+            .disabled(store.isBusyForActions || store.accounts.isEmpty)
+            Button {
+                store.resyncChatGPTDesktop()
+            } label: {
+                Label(
+                    language.text("Mở lại ChatGPT Desktop để đồng bộ phiên", "Relaunch ChatGPT Desktop to resync"),
+                    systemImage: "macwindow.on.rectangle"
+                )
+            }
+            .disabled(store.isWorking || store.isBusyForActions)
+            Divider()
+            Button { openSettings() } label: {
+                Label(language.text("Cài đặt…", "Settings…"), systemImage: "gearshape")
+            }
+            Button { openOperations() } label: {
+                Label(language.text("Vận hành…", "Operations…"), systemImage: "wrench.and.screwdriver")
+            }
+            Button { openBackupFlow(.export) } label: {
+                Label(language.text("Xuất sao lưu…", "Export backup…"), systemImage: "square.and.arrow.up")
+            }
+            Button { openBackupFlow(.import) } label: {
+                Label(language.text("Nhập sao lưu…", "Import backup…"), systemImage: "square.and.arrow.down")
+            }
+            Divider()
+            updateMenuItems
+            Button { openAbout() } label: {
+                Label(language.text("Giới thiệu", "About"), systemImage: "info.circle")
+            }
+            Divider()
+            Button(role: .destructive) { NSApplication.shared.terminate(nil) } label: {
+                Label(language.text("Thoát", "Quit"), systemImage: "power")
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(PrismTheme.popoverTextPrimary)
+                .frame(width: 26, height: 26)
+                .contentShape(Circle())
         }
-        .frame(maxHeight: .infinity, alignment: .bottom)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .frame(width: 26, height: 26)
+        .background(Circle().fill(PrismTheme.popoverSurfaceSoft))
+        .overlay(alignment: .topTrailing) {
+            if case .available = updater.state {
+                Circle()
+                    .fill(PrismTheme.statusInfo)
+                    .frame(width: 6, height: 6)
+                    .offset(x: 1, y: -1)
+                    .accessibilityHidden(true)
+            }
+        }
+        .pointingHandCursor()
+        .help(language.text("Thao tác khác", "More actions"))
+        .accessibilityLabel(language.text("Thao tác khác", "More actions"))
     }
 
-    private func automationToggleRow(
+    // MARK: - 2. Automation & Telemetry Strip
+    private var automationAndTelemetryStrip: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 12) {
+                automationTogglePill(
+                    icon: "bolt.shield.fill",
+                    title: language.text("Tự chuyển", "Auto-switch"),
+                    isOn: store.autoSwitchWhenExhausted,
+                    activeColor: PrismTheme.autoSwitch,
+                    help: language.text(
+                        "Hết quota → đổi tài khoản usable và mở lại Desktop",
+                        "When quota runs out → switch to a usable account and relaunch Desktop"
+                    ),
+                    disabled: store.isBusyForActions || store.isCheckingAutoSwitch
+                ) { store.setAutoSwitchWhenExhausted($0) }
+                .fixedSize()
+
+                automationTogglePill(
+                    icon: "arrow.uturn.backward.circle.fill",
+                    title: language.text("Tự tiếp tục", "Auto-resume"),
+                    isOn: store.autoResumeSession,
+                    activeColor: PrismTheme.accent,
+                    help: language.text(
+                        "Sau đổi tài khoản hoặc quota phục hồi: chỉ tiếp tục thread có lỗi usage-limit đã xác nhận trong ~6 giờ.",
+                        "After account switch or quota recovery: continue confirmed usage-limit threads within ~6 hours."
+                    ),
+                    disabled: store.isBusyForActions
+                ) { store.setAutoResumeSession($0) }
+                .fixedSize()
+
+                Spacer(minLength: 4)
+
+                openAIStatusBadge
+                    .fixedSize()
+            }
+
+            Rectangle()
+                .fill(PrismTheme.popoverHairline)
+                .frame(height: 0.5)
+
+            HStack(spacing: 8) {
+                Text(autoSwitchStatusCaption)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 8) {
+                    if let summary = store.tokenUsage {
+                        HStack(spacing: 3) {
+                            Text(language.text("Nay", "Today"))
+                                .foregroundStyle(.secondary)
+                            Text(formatTokenMetric(summary.today, in: language.language))
+                                .fontWeight(.medium)
+                                .foregroundStyle(PrismTheme.popoverTextPrimary)
+                        }
+                        .font(.system(size: 11).monospacedDigit())
+
+                        Text("·")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
+
+                        HStack(spacing: 3) {
+                            Text("7d")
+                                .foregroundStyle(.secondary)
+                            Text(formatTokenMetric(summary.last7Days, in: language.language))
+                                .fontWeight(.medium)
+                                .foregroundStyle(PrismTheme.popoverTextPrimary)
+                        }
+                        .font(.system(size: 11).monospacedDigit())
+                    }
+                    Button {
+                        openOperations()
+                    } label: {
+                        HStack(spacing: 2) {
+                            Text(language.text("Chi tiết", "Details"))
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9, weight: .semibold))
+                        }
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(PrismTheme.accent)
+                    }
+                    .buttonStyle(TactilePillButtonStyle())
+                    .pointingHandCursor()
+                }
+                .fixedSize()
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(PrismTheme.popoverCardBackground)
+                .shadow(color: PrismTheme.popoverCardShadow, radius: 3, y: 1)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(PrismTheme.popoverHairline, lineWidth: 0.7)
+                )
+        )
+    }
+
+    private func automationTogglePill(
         icon: String,
         title: String,
         isOn: Bool,
@@ -502,16 +639,14 @@ struct PrismQuickSwitchDeck: View {
                 .font(PrismTheme.fontCaptionBold)
                 .foregroundStyle(isOn ? activeColor : .secondary)
             Text(title)
-                .font(PrismTheme.fontCaptionBold)
-                .foregroundStyle(isOn ? activeColor : .secondary)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(isOn ? PrismTheme.popoverTextPrimary : .secondary)
                 .lineLimit(1)
-                .minimumScaleFactor(0.85)
-            Spacer(minLength: 0)
             Toggle("", isOn: Binding(
                 get: { isOn },
                 set: { onChange($0) }
             ))
-            .toggleStyle(PrismGreenSwitchToggleStyle())
+            .toggleStyle(PrismGreenSwitchToggleStyle(offColor: Color.primary.opacity(0.18)))
             .labelsHidden()
             .disabled(disabled)
             .opacity(disabled ? 0.45 : 1)
@@ -519,20 +654,14 @@ struct PrismQuickSwitchDeck: View {
         .help(help)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(title)
-        .accessibilityValue(isOn
-            ? language.text("Bật", "On")
-            : language.text("Tắt", "Off"))
+        .accessibilityValue(isOn ? language.text("Bật", "On") : language.text("Tắt", "Off"))
     }
 
     private var autoSwitchStatusCaption: String {
         if !store.autoSwitchWhenExhausted {
-            if store.autoResumeSession {
-                return language.text(
-                    "Chỉ tiếp tục sau khi đổi tay",
-                    "Resume only after manual switch"
-                )
-            }
-            return language.text("Tắt — chỉ chuyển tay", "Off — manual switch only")
+            return store.autoResumeSession
+                ? language.text("Chỉ tiếp tục sau khi đổi tay", "Resume only after manual switch")
+                : language.text("Tắt — chỉ chuyển tay", "Off — manual switch only")
         }
         if store.isCheckingAutoSwitch {
             return language.text("Đang kiểm tra…", "Checking…")
@@ -556,159 +685,33 @@ struct PrismQuickSwitchDeck: View {
             return language.text("Lỗi — thử lại", "Failed — retry")
         case .none:
             if let next = readyCandidates.first {
-                return language.text("Sẵn sàng (quota) → \(next.displayName)", "Ready (quota) → \(next.displayName)")
+                return language.text("Sẵn sàng → \(next.displayName)", "Ready → \(next.displayName)")
             }
-            // Active still has quota (auto-switch decide → active_has_quota), so
-            // there is nothing to switch to — not "all exhausted / no candidate".
             return language.text("Theo dõi · active còn quota", "Monitoring · active has quota")
         }
     }
 
-    /// Vertical clearance so center-column controls sit flush under the camera
-    /// housing. Accounts for the outer `deckTopInset` so total top offset == inset.
-    /// Non-notch: zero extra clearance (only the shared deck top inset).
-    private func topNotchClearance(for geometry: NotchGeometry) -> CGFloat {
-        guard geometry.hasNotch else { return 0 }
-        return max(0, geometry.inset - NotchRosterLayout.deckTopInset)
-    }
-
-    // MARK: - Upper Right Wing (Telemetry — denser strip)
-    private var upperRightWing: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Label(language.text("Tiêu thụ", "Usage"), systemImage: "chart.line.uptrend.xyaxis")
-                    .font(PrismTheme.fontBodyCompactBold)
-                Spacer(minLength: 4)
-                openAIStatusBadge
-                if let outlook = store.resetOutlook {
-                    resetOutlookBadge(outlook)
-                }
-                Button {
-                    PrismTheme.triggerHaptic()
-                    // Longevity-safe: AT-only usage for every saved account
-                    // (skips deferred/login rows; never prove_saved_session_refresh).
-                    store.refreshUsage(scope: .allSaved)
-                    store.refreshTokenUsage(silently: true)
-                    store.refreshQuotaHistory(silently: true)
-                    store.refreshResetOutlook(silently: true)
-                    store.refreshResetTimeline(silently: true)
-                    store.refreshResetJuice(silently: true)
-                    store.refreshOpenAIStatus(silently: true)
-                } label: {
-                    Group {
-                        if store.isBusyForActions {
-                            ProgressView()
-                                .controlSize(.mini)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                                .font(PrismTheme.fontCaption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .frame(width: 22, height: 22)
-                    .background(Circle().fill(PrismTheme.surfaceSoft))
-                }
-                .buttonStyle(.plain)
-                .disabled(store.isBusyForActions || store.accounts.isEmpty)
-                .help(language.text(
-                    "Làm mới tất cả quota tài khoản (chỉ access token)",
-                    "Refresh all account quotas (access token only)"
-                ))
-                .accessibilityLabel(language.text("Làm mới tất cả", "Refresh all"))
-            }
-
-            if let activity = store.status?.activity, activity.hasSignal {
-                HStack(spacing: 6) {
-                    Image(systemName: "waveform.path.ecg")
-                        .font(PrismTheme.fontCaption)
-                        .foregroundStyle(activity.working > 0 ? PrismTheme.accent : .secondary)
-                    Text(language.text("Phiên", "Sessions"))
-                        .font(PrismTheme.fontCaption)
-                        .foregroundStyle(.secondary)
-                    Text(activity.compactLabel)
-                        .font(PrismTheme.fontCaption.monospacedDigit())
-                        .foregroundStyle(PrismTheme.textBright)
-                    Spacer(minLength: 0)
-                }
-                .help(language.text(
-                    "▶ đang chạy · ? chờ bạn · ○ idle",
-                    "▶ working · ? waiting · ○ idle"
-                ))
-            }
-
-            if let summary = store.tokenUsage {
-                HStack(spacing: 6) {
-                    telemetryPill(
-                        title: language.text("Hôm nay", "Today"),
-                        value: formatTokenMetric(summary.today, in: language.language),
-                        accent: summary.todayCostUsd.flatMap { $0 > 0 ? formatUsdCost($0, in: language.language) : nil }
-                    )
-                    telemetryPill(
-                        title: language.text("7 ngày", "7 days"),
-                        value: formatTokenMetric(summary.last7Days, in: language.language),
-                        accent: summary.last7DaysCostUsd.flatMap { $0 > 0 ? formatUsdCost($0, in: language.language) : nil }
-                    )
-                    if let sub = summary.subagentSessions, sub > 0 {
-                        telemetryPill(
-                            title: "Sub",
-                            value: "\(sub)",
-                            accent: nil
-                        )
-                    }
-                    if let vibe = store.status?.vibeUsage {
-                        telemetryPill(
-                            title: "Vibe",
-                            value: String(format: "$%.2f", vibe.estimatedCostUsd),
-                            accent: nil
-                        )
-                    }
-                }
-            } else {
-                Text(language.text("Chưa có dữ liệu token", "No token data yet"))
-                    .font(PrismTheme.fontCaption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            HStack {
-                Link("codex-resets.com", destination: URL(string: "https://codex-resets.com/")!)
-                    .font(.system(size: 12))
-                    .help(language.text("Nguồn dữ liệu reset: Codex Resets", "Reset data from Codex Resets"))
-                Spacer()
-                Button(language.text("Chi tiết sử dụng", "Usage details")) { openOperations() }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-            }
-
-            usageWingFooter
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(PrismTheme.surfacePanel)
-                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(PrismTheme.surfaceFill, lineWidth: 0.8))
-        )
-    }
-
     private var openAIStatusBadge: some View {
         let isOperational = store.openAIStatus?.isOperational
-        let tint = isOperational.map { $0 ? PrismTheme.emerald : PrismTheme.ruby } ?? PrismTheme.textSecondary
-        return HStack(spacing: 5) {
+        let tint = isOperational.map { $0 ? PrismTheme.statusOK : PrismTheme.statusError } ?? PrismTheme.popoverTextSecondary
+        return HStack(spacing: 4) {
             Circle()
                 .fill(tint)
                 .frame(width: 6, height: 6)
             Text(isOperational.map {
                 $0 ? language.text("OpenAI ổn", "OpenAI OK") : language.text("Sự cố OpenAI", "OpenAI issue")
-            } ?? language.text("OpenAI chưa rõ", "OpenAI unknown"))
+            } ?? language.text("OpenAI —", "OpenAI —"))
                 .font(PrismTheme.fontCaptionBold)
                 .foregroundStyle(tint)
                 .lineLimit(1)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(Capsule().fill(PrismTheme.surfaceMuted))
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(
+            Capsule()
+                .fill(PrismTheme.popoverSurfaceSoft)
+                .overlay(Capsule().strokeBorder(PrismTheme.popoverHairline, lineWidth: 0.6))
+        )
         .accessibilityElement(children: .combine)
     }
 
@@ -721,278 +724,148 @@ struct PrismQuickSwitchDeck: View {
                 openURL(URL(string: "https://codex-resets.com")!)
             }
         } label: {
-            HStack(spacing: 3) {
-                Image(systemName: "antenna.radiowaves.left.and.right")
-                    .font(PrismTheme.fontMicro)
-                    .foregroundStyle(PrismTheme.accent)
-                Text(resetOutlookHeadline(outlook))
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(PrismTheme.accent)
+                    .frame(width: 5, height: 5)
+                Text(ResetOutlookPresentation.headline(outlook, language: language.language))
                     .font(PrismTheme.fontChip)
-                    .foregroundStyle(PrismTheme.textPrimary)
+                    .foregroundStyle(PrismTheme.popoverTextSecondary)
                     .lineLimit(1)
-                Image(systemName: "arrow.up.right")
-                    .font(PrismTheme.fontMicro)
-                    .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 6)
+            .padding(.horizontal, 7)
             .padding(.vertical, 2.5)
             .background(
                 Capsule()
-                    .fill(PrismTheme.surfaceMuted)
-                    .overlay(Capsule().strokeBorder(PrismTheme.surfaceFill, lineWidth: 0.8))
+                    .fill(PrismTheme.popoverSurfaceSoft)
+                    .overlay(Capsule().strokeBorder(PrismTheme.popoverHairline, lineWidth: 0.5))
             )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactilePillButtonStyle())
         .pointingHandCursor()
-        .help(resetOutlookTooltip(for: outlook))
-    }
-
-    private func resetOutlookHeadline(_ outlook: ResetOutlook) -> String {
-        ResetOutlookPresentation.headline(outlook, language: language.language)
-    }
-
-    private func resetOutlookTooltip(for outlook: ResetOutlook) -> String {
-        var lines: [String] = [resetOutlookHeadline(outlook)]
-        lines.append(language.text(
-            "Dữ liệu từ Codex Resets · codex-resets.com (không phải lịch reset cá nhân)",
-            "Data from Codex Resets · codex-resets.com (not your account reset schedule)"
+        .help(language.text(
+            "Dữ liệu từ Codex Resets (codex-resets.com) — nhấp để xem chi tiết",
+            "Data from Codex Resets (codex-resets.com) — click to view"
         ))
-        if let date = ResetOutlookPresentation.parseDate(outlook.nextResetAt) {
-            let formatter = DateFormatter()
-            formatter.locale = language.language.locale
-            formatter.dateFormat = "HH:mm dd/MM/yyyy zzz"
-            lines.append(language.text("Lịch dự kiến: ", "Scheduled: ") + formatter.string(from: date))
-        }
-        if let date = ResetOutlookPresentation.parseDate(outlook.lastResetAt) {
-            lines.append(language.text(
-                "Reset gần nhất: ",
-                "Latest reset: "
-            ) + date.formatted(.dateTime.day().month().year().locale(language.language.locale)))
-        }
-        if let summary = outlook.signalSummary, !summary.isEmpty {
-            lines.append("• " + summary)
-        } else if !outlook.windowLabel.isEmpty {
-            lines.append(language.text(
-                "• Khung giờ: \(outlook.windowLabel)",
-                "• Window: \(outlook.windowLabel)"
-            ))
-        }
-        lines.append(language.text(
-            "Nhấp để xem thông báo gốc trên codex-resets.com",
-            "Click to view the source announcement on codex-resets.com"
-        ))
-        return lines.joined(separator: "\n")
     }
 
-    private var githubRepoURL: URL {
-        URL(string: "https://github.com/anlvdt/codex-roster")!
-    }
-
-    private var usageWingFooter: some View {
-        HStack(spacing: 8) {
-            Button {
-                PrismTheme.triggerHaptic()
-                openURL(githubRepoURL)
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "chevron.left.forwardslash.chevron.right")
-                        .font(PrismTheme.fontMicro)
-                    Text("anlvdt/codex-roster")
-                        .font(PrismTheme.fontCaption)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                }
+    // MARK: - 3. Next Action Caption
+    private func nextActionCaptionRow(_ caption: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "arrow.turn.down.right")
+                .font(PrismTheme.fontCaptionBold)
                 .foregroundStyle(PrismTheme.accent)
-            }
-            .buttonStyle(.plain)
-            .pointingHandCursor()
-            .help(githubRepoURL.absoluteString)
-            .accessibilityLabel(language.text("Mở repo GitHub", "Open GitHub repository"))
-
-            Spacer(minLength: 4)
-
-            Text(AppInfo.versionLabel)
-                .font(PrismTheme.fontMono)
-                .foregroundStyle(PrismTheme.textSecondary)
-                .help(language.text(
-                    "\(AppInfo.displayName) phiên bản \(AppInfo.shortVersion)",
-                    "\(AppInfo.displayName) version \(AppInfo.shortVersion)"
-                ))
-        }
-        .padding(.top, 2)
-    }
-
-    private func telemetryPill(title: String, value: String, accent: String?) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text(title)
-                .font(PrismTheme.fontMicro)
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(PrismTheme.fontMetricSub)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-            if let accent {
-                Text(accent)
-                    .font(PrismTheme.fontChip)
-                    .foregroundStyle(PrismTheme.emerald)
-                    .lineLimit(1)
-            }
+            Text(caption)
+                .font(PrismTheme.fontCaption)
+                .foregroundStyle(Color(nsColor: .labelColor).opacity(0.86))
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 7)
-        .padding(.vertical, 5)
-        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(PrismTheme.surfaceQuiet))
+        .frame(minHeight: MenuBarRosterLayout.nextActionCaptionHeight, alignment: .center)
+        .accessibilityLabel(language.text("Việc nên làm tiếp theo", "Next action"))
+        .accessibilityValue(caption)
     }
 
-    // MARK: - Lower Deck: Flexible Full-Width Account Switchboard
+    // MARK: - 4. Roster Switchboard
     private var lowerSwitchboardDeck: some View {
-        VStack(alignment: .leading, spacing: NotchRosterLayout.switchboardContentSpacing) {
-            HStack(spacing: 8) {
-                Text(language.text("Danh bạ", "Roster"))
-                    .font(PrismTheme.fontSection)
+        VStack(alignment: .leading, spacing: MenuBarRosterLayout.switchboardContentSpacing) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text(language.text("Danh bạ", "Roster"))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(PrismTheme.popoverTextPrimary)
 
-                Text("\(filteredAccounts.count)/\(store.accounts.count)")
-                    .font(PrismTheme.fontMono)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(PrismTheme.surfaceSoft))
+                    Text("\(filteredAccounts.count)/\(store.accounts.count)")
+                        .font(PrismTheme.fontMono)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(PrismTheme.popoverSurfaceSoft))
 
-                Spacer(minLength: 6)
+                    Spacer(minLength: 4)
 
-                filterTab(label: language.text("Tất cả", "All"), filter: .all)
-                filterTab(label: language.text("Sẵn sàng", "Ready"), filter: .triage(.ready))
-                if store.accounts.contains(where: { $0.hasDeferredAccessTokenRefresh }) {
-                    filterTab(label: language.text("Chưa XM", "Unverified"), filter: .deferredUnverified)
-                }
-                if store.accounts.contains(where: { $0.triage == .needsAction }) {
-                    filterTab(label: language.text("Cần xử lý", "Needs action"), filter: .triage(.needsAction))
-                }
-                let archivedCount = store.accounts.filter(\.archived).count
-                if archivedCount > 0 {
-                    filterTab(
-                        label: language.text("Đã cất \(archivedCount)", "Archived \(archivedCount)"),
-                        filter: .archived
-                    )
-                }
-
-                toolbarIconButton(
-                    systemName: isRosterExpanded
-                        ? "arrow.down.right.and.arrow.up.left"
-                        : "arrow.up.left.and.arrow.down.right",
-                    active: isRosterExpanded,
-                    help: language.text(
-                        "Mở rộng / thu gọn danh sách",
-                        "Expand / collapse account list"
-                    )
-                ) {
-                    if reduceMotion {
-                        isRosterExpanded.toggle()
-                    } else {
-                        withAnimation(PrismTheme.snapSpring) {
-                            isRosterExpanded.toggle()
+                    HStack(spacing: 5) {
+                        toolbarIconButton(
+                            systemName: "magnifyingglass",
+                            active: isSearchVisible,
+                            help: language.text("Tìm kiếm tài khoản (⌘F)", "Search accounts (⌘F)")
+                        ) {
+                            toggleSearch()
                         }
-                    }
-                }
+                        .keyboardShortcut("f", modifiers: [.command])
 
-                toolbarIconButton(
-                    systemName: isPinnedLive ? "pin.fill" : "pin",
-                    active: isPinnedLive,
-                    help: language.text(
-                        "Ghim mở liên tục (⌘P)",
-                        "Pin open continuously (⌘P)"
-                    )
-                ) {
-                    if reduceMotion {
-                        isPinnedLive.toggle()
-                    } else {
-                        withAnimation(PrismTheme.snapSpring) {
-                            isPinnedLive.toggle()
-                        }
-                    }
-                }
-                .keyboardShortcut("p", modifiers: [.command])
+                        sortPickerMenu
 
-                toolbarIconButton(
-                    systemName: "plus",
-                    active: false,
-                    help: language.text("Thêm tài khoản (⌘⇧N)", "Add account (⌘⇧N)")
-                ) {
-                    openAddAccountFlow()
-                }
-                .keyboardShortcut("n", modifiers: [.command, .shift])
-
-                toolbarIconButton(
-                    systemName: "arrow.clockwise",
-                    active: false,
-                    help: language.text("Làm mới tất cả", "Refresh all"),
-                    busy: store.isBusyForActions,
-                    disabled: store.isBusyForActions || store.accounts.isEmpty
-                ) {
-                    // Longevity-safe: AT-only usage for every saved account.
-                    store.refreshUsage(scope: .allSaved)
-                }
-
-                Menu {
-                    Button {
-                        store.refreshUsage(scope: .allSaved)
-                    } label: {
-                        Label(
-                            language.text("Làm mới tất cả", "Refresh all"),
-                            systemImage: "arrow.clockwise"
-                        )
-                    }
-                    .disabled(store.isBusyForActions || store.accounts.isEmpty)
-                    Divider()
-                    Button { openSettings() } label: {
-                        Label(language.text("Cài đặt…", "Settings…"), systemImage: "gearshape")
-                    }
-                    Button { openOperations() } label: {
-                        Label(language.text("Vận hành…", "Operations…"), systemImage: "wrench.and.screwdriver")
-                    }
-                    Button { openBackupFlow(.export) } label: {
-                        Label(language.text("Sao lưu", "Export backup"), systemImage: "square.and.arrow.up")
-                    }
-                    Button { openBackupFlow(.import) } label: {
-                        Label(language.text("Phục hồi", "Import backup"), systemImage: "square.and.arrow.down")
-                    }
-                    Divider()
-                    updateMenuItems
-                    Button { openAbout() } label: {
-                        Label(language.text("Giới thiệu", "About"), systemImage: "info.circle")
-                    }
-                    Divider()
-                    Button(role: .destructive) { NSApplication.shared.terminate(nil) } label: {
-                        Label(language.text("Thoát", "Quit"), systemImage: "power")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(PrismTheme.fontBodyCompactBold)
-                        .frame(width: 26, height: 26)
-                        .background(Circle().fill(PrismTheme.surfaceFill))
-                        .overlay(alignment: .topTrailing) {
-                            // A quiet dot so an available update is discoverable
-                            // without opening the menu (audit IA-4).
-                            if case .available = updater.state {
-                                Circle()
-                                    .fill(PrismTheme.statusInfo)
-                                    .frame(width: 6, height: 6)
-                                    .offset(x: 1, y: -1)
-                                    .accessibilityHidden(true)
+                        toolbarIconButton(
+                            systemName: isRosterExpanded
+                                ? "arrow.down.right.and.arrow.up.left"
+                                : "arrow.up.left.and.arrow.down.right",
+                            active: isRosterExpanded,
+                            help: language.text(
+                                "Mở rộng 2 cột / thu gọn 1 cột",
+                                "Expand 2 columns / collapse 1 column"
+                            )
+                        ) {
+                            if reduceMotion {
+                                isRosterExpanded.toggle()
+                            } else {
+                                withAnimation(PrismTheme.snapSpring) {
+                                    isRosterExpanded.toggle()
+                                }
                             }
                         }
+
+                        toolbarIconButton(
+                            systemName: isPinnedLive ? "pin.fill" : "pin",
+                            active: isPinnedLive,
+                            help: language.text(
+                                "Ghim mở liên tục (⌘P)",
+                                "Pin open continuously (⌘P)"
+                            )
+                        ) {
+                            isPinnedLive.toggle()
+                        }
+                        .keyboardShortcut("p", modifiers: [.command])
+                    }
+                    .fixedSize()
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .pointingHandCursor()
-                .help(language.text("Thao tác khác", "More actions"))
-                .accessibilityLabel(language.text("Thao tác khác", "More actions"))
+                .frame(height: 26)
+
+                HStack(spacing: 2) {
+                    filterTab(label: language.text("Tất cả", "All"), filter: .all)
+                    filterTab(label: language.text("Sẵn sàng", "Ready"), filter: .triage(.ready))
+                    if store.accounts.contains(where: { $0.hasDeferredAccessTokenRefresh }) {
+                        filterTab(label: language.text("Chưa XM", "Unverified"), filter: .deferredUnverified)
+                    }
+                    if store.accounts.contains(where: { $0.triage == .needsAction }) {
+                        filterTab(label: language.text("Cần xử lý", "Needs action"), filter: .triage(.needsAction))
+                    }
+                    let archivedCount = store.accounts.filter(\.archived).count
+                    if archivedCount > 0 {
+                        filterTab(
+                            label: language.text("Đã cất \(archivedCount)", "Archived \(archivedCount)"),
+                            filter: .archived
+                        )
+                    }
+                }
+                .padding(2.5)
+                .frame(maxWidth: .infinity)
+                .frame(height: 26)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(PrismTheme.popoverSegmentTrack)
+                )
+
+                if isSearchVisible {
+                    searchBarRow
+                        .transition(reduceMotion ? .identity : .opacity.combined(with: .move(edge: .top)))
+                }
             }
-            .frame(height: NotchRosterLayout.switchboardHeaderHeight)
+            .frame(height: isSearchVisible ? MenuBarRosterLayout.switchboardHeaderHeight + 34 : MenuBarRosterLayout.switchboardHeaderHeight)
 
             if filteredAccounts.isEmpty && !store.hasLoadedAccounts {
-                // First load in flight: show a loading row instead of claiming the
-                // roster is empty (audit FLOW-8). If that load already failed,
-                // offer a retry instead of spinning forever (review finding 9).
                 HStack(spacing: 8) {
                     if store.didFailInitialLoad {
                         Image(systemName: "exclamationmark.triangle.fill")
@@ -1015,19 +888,28 @@ struct PrismQuickSwitchDeck: View {
                 .frame(height: rosterGridHeight, alignment: .top)
                 .accessibilityElement(children: .combine)
             } else if filteredAccounts.isEmpty {
+                let isSearching = isSearchVisible && !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 RosterEmptyState(
                     title: store.accounts.isEmpty
                         ? language.text("Chưa có tài khoản", "No saved accounts")
-                        : language.text("Không có tài khoản phù hợp", "No matching accounts"),
+                        : (isSearching
+                            ? language.text("Không tìm thấy tài khoản", "No search matches")
+                            : language.text("Không có tài khoản phù hợp", "No matching accounts")),
                     detail: store.accounts.isEmpty
-                        ? language.text("Thêm tài khoản để theo dõi quota và chuyển phiên.", "Add an account to track quota and switch sessions.")
-                        : language.text("Không có tài khoản trong trạng thái này. Xem lại tất cả tài khoản.", "No accounts in this state. View all saved accounts."),
+                        ? language.text("Thêm 1 hoặc nhiều tài khoản cùng lúc để theo dõi quota và chuyển phiên.", "Add one or multiple accounts at once to track quota and switch sessions.")
+                        : (isSearching
+                            ? language.text("Thử từ khóa khác hoặc xóa bộ lọc tìm kiếm hiện tại.", "Try another query or clear the current search filter.")
+                            : language.text("Không có tài khoản trong trạng thái này. Xem lại tất cả tài khoản.", "No accounts in this state. View all saved accounts.")),
                     actionTitle: store.accounts.isEmpty
-                        ? language.text("Thêm tài khoản", "Add account")
-                        : language.text("Xem tất cả", "Show all")
+                        ? language.text("Thêm tài khoản", "Add accounts")
+                        : (isSearching
+                            ? language.text("Xóa tìm kiếm", "Clear search")
+                            : language.text("Xem tất cả", "Show all"))
                 ) {
                     if store.accounts.isEmpty {
                         openAddAccountFlow()
+                    } else if isSearching {
+                        searchQuery = ""
                     } else {
                         rosterFilter = .all
                     }
@@ -1036,30 +918,27 @@ struct PrismQuickSwitchDeck: View {
             } else {
                 ScrollView {
                     let accounts = orderedRosterAccounts
-                    let ranges = NotchRosterLayout.columnRanges(accountCount: accounts.count, columns: rosterColumnCount)
+                    let ranges = MenuBarRosterLayout.columnRanges(accountCount: accounts.count, columns: rosterColumnCount)
                     let showHeaders = rosterSectionCounts.count > 1
                     let shortcuts = switchableShortcutMap
 
-                    HStack(alignment: .top, spacing: NotchRosterLayout.columnSpacing) {
+                    HStack(alignment: .top, spacing: MenuBarRosterLayout.columnSpacing) {
                         ForEach(ranges.indices, id: \.self) { column in
                             let range = ranges[column]
-                            VStack(alignment: .leading, spacing: NotchRosterLayout.rowSpacing) {
+                            VStack(alignment: .leading, spacing: MenuBarRosterLayout.rowSpacing) {
                                 ForEach(Array(accounts[range])) { account in
                                     let index = accounts.firstIndex(where: { $0.id == account.id }) ?? range.lowerBound
                                     let startsGroup = index == range.lowerBound || accounts[index - 1].planGroupKey != account.planGroupKey
                                     if showHeaders && startsGroup {
                                         let continued = index > 0 && accounts[index - 1].planGroupKey == account.planGroupKey
                                         let count = accounts.filter { $0.planGroupKey == account.planGroupKey }.count
-                                        Text("\(planGroupTitle(account.planGroupKey)) · \(count)" + (continued ? language.text(" · tiếp", " · continued") : ""))
-                                            .font(PrismTheme.fontChip)
-                                            .foregroundStyle(PrismTheme.textSecondary)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                            .frame(height: NotchRosterLayout.sectionHeaderHeight)
-                                            .padding(.top, index == range.lowerBound ? 0 : NotchRosterLayout.sectionHeaderTopGap)
+                                        planGroupHeader(key: account.planGroupKey, count: count, continued: continued)
+                                            .padding(.top, index == range.lowerBound ? 0 : MenuBarRosterLayout.sectionHeaderTopGap)
                                     }
-                                    PrismCompactAccountCard(
+                                    MenuBarCompactAccountCard(
                                         account: account,
                                         shortcutIndex: shortcuts[account.id],
+                                        enableNumericShortcutBinding: !isSearchVisible,
                                         justSwitchedID: $justSwitchedID,
                                         openEditAccount: openEditAccount,
                                         openReloginFlow: openReloginFlow
@@ -1070,26 +949,210 @@ struct PrismQuickSwitchDeck: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .top)
-                    .padding(.vertical, NotchRosterLayout.gridVerticalPadding / 2)
+                    .padding(.vertical, MenuBarRosterLayout.gridVerticalPadding / 2)
+                    .padding(.bottom, rosterNeedsScroll ? 10 : 0)
                 }
                 .scrollDisabled(!rosterNeedsScroll)
                 .frame(maxWidth: .infinity)
-                .frame(height: rosterGridHeight)
+                .frame(
+                    minHeight: MenuBarRosterLayout.rowHeight + MenuBarRosterLayout.gridVerticalPadding,
+                    idealHeight: rosterGridHeight,
+                    maxHeight: rosterGridHeight
+                )
+                .mask {
+                    if rosterNeedsScroll {
+                        VStack(spacing: 0) {
+                            Rectangle().fill(.black)
+                            LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                                .frame(height: 16)
+                        }
+                    } else {
+                        Rectangle().fill(.black)
+                    }
+                }
             }
         }
-        .padding(.horizontal, NotchRosterLayout.switchboardHorizontalInset)
-        .padding(.top, NotchRosterLayout.switchboardTopInset)
-        .padding(.bottom, NotchRosterLayout.switchboardBottomInset)
+        .padding(.horizontal, MenuBarRosterLayout.switchboardHorizontalInset)
+        .padding(.top, MenuBarRosterLayout.switchboardTopInset)
+        .padding(.bottom, MenuBarRosterLayout.switchboardBottomInset)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
+    private var searchBarRow: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+            TextField(
+                language.text("Lọc theo tên, email, gói hoặc workspace…", "Filter by name, email, plan, or workspace…"),
+                text: $searchQuery
+            )
+            .textFieldStyle(.plain)
+            .font(.system(size: 11.5))
+            .focused($isSearchFocused)
+            .onExitCommand {
+                toggleSearch()
+            }
+
+            if !searchQuery.isEmpty {
+                Button {
+                    searchQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .pointingHandCursor()
+                .accessibilityLabel(language.text("Xóa tìm kiếm", "Clear search"))
+            }
+
+            Button {
+                toggleSearch()
+            } label: {
+                Text(language.text("Đóng", "Done"))
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .pointingHandCursor()
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 28)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(PrismTheme.surfaceQuiet)
-                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(PrismTheme.borderSubtle, lineWidth: 0.8))
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(PrismTheme.popoverCardBackground)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(isSearchFocused ? PrismTheme.accent.opacity(0.45) : PrismTheme.popoverHairline, lineWidth: 0.8)
+                )
         )
-        .onAppear {
-            store.refreshResetOutlook(silently: true)
-            store.refreshResetTimeline(silently: true)
-            store.refreshResetJuice(silently: true)
+    }
+
+    private func planGroupHeader(key: String, count: Int, continued: Bool) -> some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(planGroupTint(key))
+                .frame(width: 6, height: 6)
+            Text(planGroupTitle(key).uppercased() + (continued ? language.text(" · TIẾP", " · CONT.") : ""))
+                .font(.system(size: 10, weight: .semibold, design: .rounded))
+                .tracking(0.4)
+                .foregroundStyle(Color(nsColor: .labelColor).opacity(0.68))
+            Spacer(minLength: 4)
+            Text("\(count)")
+                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                .foregroundStyle(Color(nsColor: .labelColor).opacity(0.45))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: MenuBarRosterLayout.sectionHeaderHeight)
+    }
+
+    private func planGroupTint(_ key: String) -> Color {
+        switch key {
+        case "pro": return PrismTheme.violet
+        case "plus": return PrismTheme.accent
+        case "business", "enterprise": return PrismTheme.cyan
+        case "team": return PrismTheme.autoSwitch
+        case "edu": return PrismTheme.statusOK
+        default: return .secondary
+        }
+    }
+
+    private var sortPickerMenu: some View {
+        Menu {
+            ForEach(AccountSortMode.allCases) { mode in
+                Button {
+                    store.setAccountSortMode(mode)
+                } label: {
+                    if store.accountSortMode == mode {
+                        Label(mode.title(in: language.language), systemImage: "checkmark")
+                    } else {
+                        Text(mode.title(in: language.language))
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "arrow.up.arrow.down")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(PrismTheme.popoverTextPrimary)
+                .frame(width: 26, height: 26)
+                .contentShape(Circle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .frame(width: 26, height: 26)
+        .background(Circle().fill(PrismTheme.popoverSurfaceSoft))
+        .pointingHandCursor()
+        .help(language.text(
+            "Sắp xếp: \(store.accountSortMode.title(in: language.language))",
+            "Sort: \(store.accountSortMode.title(in: language.language))"
+        ))
+        .accessibilityLabel(language.text("Sắp xếp danh bạ", "Sort roster"))
+    }
+
+    // MARK: - 5. Footer
+    private var footerBar: some View {
+        VStack(spacing: 5) {
+            Rectangle()
+                .fill(PrismTheme.popoverHairline)
+                .frame(height: 0.5)
+            HStack(spacing: 8) {
+                if store.isSwitching {
+                    HStack(spacing: 5) {
+                        ProgressView().controlSize(.mini)
+                        Text(store.switchPhaseMessage ?? language.text("Đang chuyển tài khoản…", "Switching account…"))
+                            .font(PrismTheme.fontCaption)
+                            .foregroundStyle(PrismTheme.accent)
+                            .lineLimit(1)
+                    }
+                } else if let toast = store.toast {
+                    HStack(spacing: 5) {
+                        Image(systemName: toast.kind == .success ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(toast.kind == .success ? PrismTheme.statusOK : PrismTheme.statusWarn)
+                            .font(PrismTheme.fontCaption)
+                        Text(toast.text)
+                            .font(PrismTheme.fontCaption)
+                            .foregroundStyle(PrismTheme.popoverTextPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                } else {
+                    Button {
+                        PrismTheme.triggerHaptic()
+                        openURL(URL(string: "https://github.com/anlvdt/codex-roster")!)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("Codex Roster")
+                                .font(.system(size: 10.5, weight: .medium))
+                            Text(AppInfo.versionLabel.replacingOccurrences(of: "Codex Roster ", with: ""))
+                                .font(PrismTheme.fontMono)
+                                .foregroundStyle(.tertiary)
+                        }
+                        .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .pointingHandCursor()
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    PrismTheme.triggerHaptic()
+                    openSettings()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 10, weight: .medium))
+                        Text(language.text("Cài đặt", "Settings"))
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                    .foregroundStyle(.secondary)
+                }
+                .buttonStyle(TactilePillButtonStyle())
+                .pointingHandCursor()
+                .keyboardShortcut(",", modifiers: [.command])
+            }
+            .frame(height: 16)
         }
     }
 
@@ -1107,14 +1170,12 @@ struct PrismQuickSwitchDeck: View {
             Label(language.text("Đang dùng bản mới nhất", "You're up to date"), systemImage: "checkmark.circle")
         case .failed(let message):
             Text(language.text("Cập nhật thất bại: \(message)", "Update failed: \(message)"))
-                .foregroundStyle(PrismTheme.ruby)
+                .foregroundStyle(PrismTheme.statusError)
                 .help(message)
         default:
             EmptyView()
         }
         if RosterUpdateMenuAction.resolve(state) == .install, case .available(let update) = state {
-            // Installing replaces the running app: confirm and name the version
-            // instead of starting immediately from a menu item (audit IA-4).
             Button { pendingUpdateInstall = update } label: {
                 Label(language.text("Cài bản \(update.version)", "Install \(update.version)"), systemImage: "arrow.down.app")
             }
@@ -1129,11 +1190,13 @@ struct PrismQuickSwitchDeck: View {
 
     private func planGroupTitle(_ key: String) -> String {
         switch key {
-        case "pro": return language.text("Pro", "Pro")
-        case "plus": return language.text("Plus", "Plus")
-        case "team": return language.text("Team / Business", "Team / Business")
-        case "edu": return language.text("Edu / K12", "Edu / K12")
-        case "free": return language.text("Free / Go", "Free / Go")
+        case "pro": return "Pro"
+        case "plus": return "Plus"
+        case "business": return "Business"
+        case "team": return "Team"
+        case "enterprise": return "Enterprise"
+        case "edu": return "Edu / K12"
+        case "free": return "Free / Go"
         default: return language.text("Khác", "Other")
         }
     }
@@ -1144,6 +1207,7 @@ struct PrismQuickSwitchDeck: View {
         help: String,
         busy: Bool = false,
         disabled: Bool = false,
+        tint: Color? = nil,
         action: @escaping () -> Void
     ) -> some View {
         Button {
@@ -1156,21 +1220,26 @@ struct PrismQuickSwitchDeck: View {
                         .controlSize(.mini)
                 } else {
                     Image(systemName: systemName)
-                        .font(PrismTheme.fontBodyCompactBold)
+                        .font(.system(size: 11, weight: .semibold))
                 }
             }
-            // Visual stays 26pt; the hit target is raised to the 28pt minimum
-            // recommended for pointer targets (audit A11Y-5).
             .frame(width: 26, height: 26)
             .background(
                 Circle()
-                    .fill(active ? PrismTheme.accent.opacity(0.9) : PrismTheme.surfaceFill)
+                    .fill(
+                        active
+                            ? PrismTheme.accent
+                            : (tint.map { $0.opacity(0.14) } ?? PrismTheme.popoverSurfaceSoft)
+                    )
             )
-            .frame(minWidth: 28, minHeight: 28)
-            .contentShape(Rectangle())
-            .foregroundStyle(active ? PrismTheme.textOnAccent : Color.primary)
+            .contentShape(Circle())
+            .foregroundStyle(
+                active
+                    ? PrismTheme.textOnAccent
+                    : (tint ?? PrismTheme.popoverTextPrimary)
+            )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactilePillButtonStyle())
         .pointingHandCursor()
         .help(help)
         .disabled(disabled || busy)
@@ -1192,10 +1261,19 @@ struct PrismQuickSwitchDeck: View {
         } label: {
             Text(label)
                 .font(isSelected ? PrismTheme.fontBodyCompactBold : PrismTheme.fontBodyCompactMedium)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(Capsule().fill(isSelected ? PrismTheme.accent : PrismTheme.surfaceSoft))
-                .foregroundStyle(isSelected ? PrismTheme.textOnAccent : Color.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.88)
+                .frame(maxWidth: .infinity)
+                .frame(height: 21)
+                .background {
+                    if isSelected {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(PrismTheme.popoverSegmentActive)
+                            .shadow(color: PrismTheme.popoverSegmentShadow, radius: 1.5, y: 0.5)
+                    }
+                }
+                .foregroundStyle(isSelected ? PrismTheme.popoverTextPrimary : PrismTheme.popoverTextSecondary)
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(.plain)
         .pointingHandCursor()
@@ -1204,54 +1282,58 @@ struct PrismQuickSwitchDeck: View {
     }
 }
 
-/// Dedicated card so LazyVGrid context menus capture this card's account ID,
-/// not a recycled parent-helper closure from another switchboard cell.
-private struct PrismCompactAccountCard: View {
+/// Dedicated card so context menus capture this card's account ID reliably.
+private struct MenuBarCompactAccountCard: View {
     @EnvironmentObject private var store: AccountStore
     @EnvironmentObject private var language: LanguageStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let account: SavedAccount
     let shortcutIndex: Int?
+    let enableNumericShortcutBinding: Bool
     @Binding var justSwitchedID: UUID?
     let openEditAccount: (SavedAccount) -> Void
     let openReloginFlow: (UUID) -> Void
     @State private var showsDetails = false
+    @State private var isHovered = false
 
     var body: some View {
-        // Freeze the row identity for Login / menu actions — never use selection
-        // or "first account that requires login".
         let targetID = account.id
         let quota = account.usage?.fiveHour?.displayRemainingPercent
         let week = account.usage?.weekly?.displayRemainingPercent
         let isJustSwitched = justSwitchedID == account.id
 
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 10) {
-                if let shortcutIndex {
-                    Text("\(shortcutIndex)")
-                        .font(PrismTheme.fontMonoBold)
-                        .foregroundStyle(PrismTheme.textPrimary)
-                        .frame(width: 26, height: 26)
-                        .background(
-                            RoundedRectangle(cornerRadius: 3.5, style: .continuous)
-                                .fill(PrismTheme.surfaceStrong)
-                                .overlay(RoundedRectangle(cornerRadius: 3.5, style: .continuous).strokeBorder(PrismTheme.borderStrong, lineWidth: 0.8))
-                        )
-                } else {
-                    Text(String(account.displayName.prefix(1)).uppercased())
-                        .font(PrismTheme.fontChip)
-                        .foregroundStyle(PrismTheme.quotaTint(percent: quota))
-                        .frame(width: 26, height: 26)
-                        .background(Circle().fill(PrismTheme.quotaTint(percent: quota).opacity(0.15)))
-                }
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 8) {
+                Text(String(account.displayName.prefix(1)).uppercased())
+                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                    .foregroundStyle(PrismTheme.quotaTextTint(percent: quota))
+                    .frame(width: 28, height: 28)
+                    .background(Circle().fill(PrismTheme.quotaTint(percent: quota).opacity(0.16)))
 
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 1.5) {
                     HStack(spacing: 5) {
                         Text(account.displayName)
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(PrismTheme.textPrimary)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(PrismTheme.popoverTextPrimary)
                             .lineLimit(1)
+                            .layoutPriority(1)
+                        if let plan = account.planLabel, !plan.isEmpty {
+                            compactPlanChip(plan)
+                        }
+                        if let workspace = account.displayWorkspaceBadge {
+                            HStack(spacing: 2) {
+                                Image(systemName: "building.2")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                Text(workspace)
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(PrismTheme.chipFill(PrismTheme.statusOK, opacity: 0.14)))
+                            .foregroundStyle(PrismTheme.statusOK)
+                        }
                         if account.bankedResetCount > 0 {
                             PrismBankedResetCountBadge(
                                 count: account.bankedResetCount,
@@ -1264,35 +1346,23 @@ private struct PrismCompactAccountCard: View {
                         }
                     }
                     Text(account.email)
-                        .font(.system(size: 12))
+                        .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            }
-            HStack(spacing: 16) {
-                HStack(spacing: 16) {
-                    // Free/Go plans have no weekly limit and only a monthly one,
-                    // so the primary window is labelled by what it really is.
-                    quotaLabel(account.usage?.primaryWindowLabel ?? "5h", percent: quota)
-                    // Free/Go have no weekly limit: showing "7d —" was noise.
-                    if account.usage?.showsWeeklyWindow ?? true {
-                        quotaLabel("7d", percent: week)
-                    }
-                }
-                .frame(maxWidth: .infinity)
-
                 Button { showsDetails.toggle() } label: {
                     Image(systemName: "info.circle")
-                        .font(.system(size: 14))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 32)
-                        .contentShape(Rectangle())
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(PrismTheme.popoverTextSecondary.opacity(isHovered ? 0.9 : 0.45))
+                        .frame(width: 22, height: 22)
+                        .background(Circle().fill(isHovered ? PrismTheme.popoverSurfaceSoft : Color.clear))
+                        .contentShape(Circle())
                 }
-                .accessibilityLabel(language.text("Chi tiết \(account.displayName)", "Details for \(account.displayName)"))
-                .buttonStyle(.plain)
+                .buttonStyle(TactilePillButtonStyle())
+                .pointingHandCursor()
                 .help(language.text("Chi tiết tài khoản", "Account details"))
                 .accessibilityLabel(language.text("Chi tiết \(account.displayName)", "Details for \(account.displayName)"))
                 .popover(isPresented: $showsDetails) { accountDetails }
@@ -1303,55 +1373,84 @@ private struct PrismCompactAccountCard: View {
                             .font(PrismTheme.fontCaptionBold)
                             .foregroundStyle(.secondary)
                     } else if account.isActive {
-                        HStack(spacing: 2) {
+                        HStack(spacing: 3) {
                             Image(systemName: "checkmark.circle.fill")
-                                .font(PrismTheme.fontChipIcon)
+                                .font(.system(size: 10))
                             Text(language.text("Đang dùng", "Active"))
                                 .font(PrismTheme.fontCaptionBold)
                         }
-                        .foregroundStyle(PrismTheme.emerald)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3.5)
-                        .background(Capsule().fill(PrismTheme.emerald.opacity(0.16)))
+                        .foregroundStyle(PrismTheme.statusOK)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
+                        .background(Capsule().fill(PrismTheme.statusOK.opacity(0.14)))
                     } else if account.requiresLogin {
                         Button {
                             guard accountForContextMenuAction(in: store.accounts, capturedID: targetID) != nil else { return }
                             openReloginFlow(targetID)
                         } label: {
-                            Text(language.text("Login", "Login"))
+                            Text("Login")
                                 .font(PrismTheme.fontCaptionBold)
-                                .foregroundStyle(PrismTheme.amber)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3.5)
-                                .background(Capsule().fill(PrismTheme.amber.opacity(0.18)))
+                                .foregroundStyle(PrismTheme.statusWarn)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4.5)
+                                .background(Capsule().fill(PrismTheme.statusWarn.opacity(0.16)))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(TactilePillButtonStyle())
                         .pointingHandCursor()
                     } else if canOfferSwitch {
-                        if let shortcutIndex {
-                            switchButton(targetID: targetID)
+                        if let shortcutIndex, enableNumericShortcutBinding {
+                            switchButton(targetID: targetID, shortcutIndex: shortcutIndex)
                                 .help(manualSwitchHelp)
                                 .keyboardShortcut(KeyEquivalent(Character("\(shortcutIndex)")), modifiers: [])
                         } else {
-                            switchButton(targetID: targetID)
+                            switchButton(targetID: targetID, shortcutIndex: shortcutIndex)
                                 .help(manualSwitchHelp)
                         }
                     }
                 }
                 .fixedSize()
             }
+
+            HStack(spacing: 12) {
+                quotaLabel(account.usage?.primaryWindowLabel ?? "5h", percent: quota)
+                if account.usage?.showsWeeklyWindow ?? true {
+                    quotaLabel(language.text("Tuần", "7d"), percent: week)
+                }
+            }
+            .padding(.leading, 36)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 4)
-        .frame(height: NotchRosterLayout.rowHeight, alignment: .center)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .frame(height: MenuBarRosterLayout.rowHeight, alignment: .center)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(isJustSwitched ? PrismTheme.chipFill(PrismTheme.accent) : (account.isActive ? PrismTheme.emerald.opacity(0.06) : PrismTheme.surfaceSoft))
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(
+                    isJustSwitched
+                        ? PrismTheme.chipFill(PrismTheme.accent, opacity: 0.14)
+                        : (account.isActive
+                            ? PrismTheme.popoverCardActiveBackground
+                            : (isHovered ? PrismTheme.popoverCardHoverBackground : PrismTheme.popoverCardBackground))
+                )
+                .shadow(color: PrismTheme.popoverCardShadow, radius: isHovered ? 4 : 2.5, y: 1)
                 .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(account.isActive ? PrismTheme.emerald.opacity(0.65) : PrismTheme.borderSoft, lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(
+                            account.isActive
+                                ? PrismTheme.statusOK.opacity(0.45)
+                                : (isHovered ? PrismTheme.popoverBorderSoft : PrismTheme.popoverHairline),
+                            lineWidth: account.isActive ? 1.0 : 0.6
+                        )
                 }
         )
+        .onHover { hovering in
+            if reduceMotion {
+                isHovered = hovering
+            } else {
+                withAnimation(.easeOut(duration: 0.14)) {
+                    isHovered = hovering
+                }
+            }
+        }
         .contextMenu {
             if canOfferSwitch && !account.requiresLogin {
                 Button {
@@ -1436,58 +1535,201 @@ private struct PrismCompactAccountCard: View {
         }
     }
 
-    /// Manual Switch when activation is not blocked — Free/exhausted rows stay
-    /// switchable by hand. Shortcuts / Ready / auto-switch keep `isUsableForSwitch`.
     private var canOfferSwitch: Bool {
         !account.archived && !account.usageErrorBlocksActivation
+    }
+
+    private func compactPlanChip(_ plan: String) -> some View {
+        let lower = plan.lowercased()
+        let tint: Color
+        if lower.contains("pro") {
+            tint = PrismTheme.violet
+        } else if lower.contains("business") || lower.contains("enterprise") {
+            tint = PrismTheme.cyan
+        } else if lower.contains("team") {
+            tint = PrismTheme.autoSwitch
+        } else if lower.contains("plus") {
+            tint = PrismTheme.accent
+        } else {
+            tint = .secondary
+        }
+        return Text(plan.uppercased())
+            .font(.system(size: 8.5, weight: .bold, design: .rounded))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 4.5)
+            .padding(.vertical, 1.5)
+            .background(Capsule().fill(tint == .secondary ? PrismTheme.popoverSurfaceSoft : tint.opacity(0.14)))
+            .fixedSize()
     }
 
     private func quotaLabel(_ title: String, percent: Int?) -> some View {
         RosterQuotaMeter(
             title: title,
             remaining: percent,
-            remainingLabel: language.text("Quota còn lại", "Remaining quota")
+            remainingLabel: language.text("Quota còn lại", "Remaining quota"),
+            inline: true
         )
     }
 
     private var accountDetails: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(account.displayName).font(.headline)
-            HStack {
-                Text(account.email).font(.system(size: 12)).textSelection(.enabled)
-                CopyEmailButton(email: account.email)
+        let quota = account.usage?.fiveHour?.displayRemainingPercent
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Text(String(account.displayName.prefix(1)).uppercased())
+                    .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                    .foregroundStyle(PrismTheme.quotaTextTint(percent: quota))
+                    .frame(width: 32, height: 32)
+                    .background(Circle().fill(PrismTheme.quotaTint(percent: quota).opacity(0.16)))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(account.displayName)
+                            .font(.system(size: 14, weight: .semibold))
+                            .lineLimit(1)
+                        if let plan = account.planLabel, !plan.isEmpty {
+                            compactPlanChip(plan)
+                        }
+                        if let workspace = account.displayWorkspaceBadge {
+                            Text(workspace)
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(PrismTheme.chipFill(PrismTheme.statusOK, opacity: 0.14)))
+                                .foregroundStyle(PrismTheme.statusOK)
+                                .lineLimit(1)
+                        }
+                    }
+                    HStack(spacing: 4) {
+                        Text(account.email)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        CopyEmailButton(email: account.email, iconSize: 10.5)
+                    }
+                }
             }
+
             if let status = rowStatus {
-                Text(status.text).foregroundStyle(status.tint)
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(status.tint)
+                        .frame(width: 6, height: 6)
+                    Text(status.text)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(status.tint)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(status.tint.opacity(0.10)))
             }
-            PrismDualChamberGauge(fiveHour: account.usage?.fiveHour, weekly: account.usage?.weekly)
-            if let month = account.monthlyQuotaRemainingPercent {
-                Text(language.text("Hạn mức tháng còn \(month)%", "Monthly quota remaining: \(month)%"))
+
+            PrismDualChamberGauge(
+                fiveHour: account.usage?.fiveHour,
+                weekly: account.usage?.weekly,
+                primaryLabel: account.usage?.primaryWindowLabel,
+                showsWeekly: account.usage?.showsWeeklyWindow ?? true
+            )
+
+            if account.monthlyQuotaRemainingPercent != nil || account.creditsBalanceDisplay != nil
+                || account.bankedResetCount > 0 || account.hasLunaReserve || account.showsFreePlanChip {
+                Rectangle()
+                    .fill(PrismTheme.popoverHairline)
+                    .frame(height: 0.5)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    if let month = account.monthlyQuotaRemainingPercent {
+                        detailKeyValueRow(language.text("Hạn mức tháng", "Monthly quota"), "\(month)%")
+                    }
+                    if let balance = account.creditsBalanceDisplay {
+                        detailKeyValueRow(language.text("Tín dụng", "Credits"), balance)
+                    }
+                    if account.bankedResetCount > 0 {
+                        detailKeyValueRow(language.text("Reset dự phòng", "Banked resets"), "×\(account.bankedResetCount)")
+                    }
+                    if account.hasLunaReserve {
+                        detailKeyValueRow("Luna Reserve", language.text("Có sẵn", "Available"))
+                    }
+                    if account.showsFreePlanChip {
+                        Text(language.text("Free / Go · không tự chuyển tới tài khoản này", "Free / Go · excluded from auto-switch"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
-            if let balance = account.creditsBalanceDisplay {
-                Text(language.text("Tín dụng: \(balance)", "Credits: \(balance)"))
-            }
-            if account.bankedResetCount > 0 {
-                Text(language.text(
-                    "Reset dự phòng ×\(account.bankedResetCount)",
-                    "Banked reset ×\(account.bankedResetCount)"
-                ))
-            }
-            if account.hasLunaReserve {
-                Label(language.text("Luna Reserve", "Luna Reserve"), systemImage: "moon.fill")
-            }
-            if account.showsFreePlanChip {
-                Text(language.text("Free / Go · không tự chuyển tới tài khoản này", "Free / Go · excluded from auto-switch"))
-                    .foregroundStyle(.secondary)
+
+            Rectangle()
+                .fill(PrismTheme.popoverHairline)
+                .frame(height: 0.5)
+
+            HStack(spacing: 8) {
+                Button {
+                    showsDetails = false
+                    openEditAccount(account)
+                } label: {
+                    Label(language.text("Sửa nhãn", "Edit label"), systemImage: "pencil")
+                }
+                .controlSize(.small)
+
+                Spacer()
+
+                if account.requiresLogin {
+                    Button {
+                        showsDetails = false
+                        openReloginFlow(account.id)
+                    } label: {
+                        Text(language.text("Đăng nhập lại", "Sign in again"))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                } else if canOfferSwitch && !account.isActive {
+                    Button {
+                        showsDetails = false
+                        store.activate(account, force: true)
+                    } label: {
+                        Text(language.text("Chuyển sang phiên này", "Switch to account"))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
             }
         }
         .font(.system(size: 12))
-        .padding(18)
+        .padding(16)
         .frame(width: 340)
     }
 
-    private func switchButton(targetID: UUID) -> some View {
-        Button {
+    private func detailKeyValueRow(_ key: String, _ value: String) -> some View {
+        HStack {
+            Text(key)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text(value)
+                .fontWeight(.medium)
+                .monospacedDigit()
+        }
+        .font(.system(size: 11.5))
+    }
+
+    private func switchButton(targetID: UUID, shortcutIndex: Int?) -> some View {
+        let isTopNext = shortcutIndex == 1
+        let pillFill: Color = isHovered
+            ? PrismTheme.accent
+            : (isTopNext ? PrismTheme.accent.opacity(0.11) : PrismTheme.popoverSurfaceSoft)
+        let pillText: Color = isHovered
+            ? PrismTheme.textOnAccent
+            : (isTopNext ? PrismTheme.accent : PrismTheme.popoverTextPrimary)
+        let pillStroke: Color = isHovered
+            ? PrismTheme.accent
+            : (isTopNext ? PrismTheme.accent.opacity(0.28) : PrismTheme.popoverHairline)
+        let badgeFill: Color = isHovered
+            ? Color.white.opacity(0.24)
+            : (isTopNext ? PrismTheme.accent.opacity(0.14) : Color.primary.opacity(0.08))
+        let badgeText: Color = isHovered
+            ? Color.white
+            : (isTopNext ? PrismTheme.accent : PrismTheme.popoverTextSecondary)
+
+        return Button {
             PrismTheme.triggerHaptic()
             if reduceMotion {
                 justSwitchedID = targetID
@@ -1499,22 +1741,32 @@ private struct PrismCompactAccountCard: View {
             guard let target = accountForContextMenuAction(in: store.accounts, capturedID: targetID) else { return }
             store.activate(target, force: true)
         } label: {
-            Text(language.text("Đổi", "Switch"))
-                .font(PrismTheme.fontCaptionBold)
-                .foregroundStyle(PrismTheme.textPrimary)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 7)
-                .background(
-                    Capsule()
-                        .fill(PrismTheme.accent)
-                )
+            HStack(spacing: 4) {
+                if let shortcutIndex {
+                    Text("\(shortcutIndex)")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundStyle(badgeText)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(badgeFill))
+                }
+                Text(language.text("Đổi", "Switch"))
+                    .font(PrismTheme.fontCaptionBold)
+            }
+            .foregroundStyle(pillText)
+            .padding(.horizontal, shortcutIndex == nil ? 10 : 8)
+            .padding(.vertical, 4.5)
+            .background(
+                Capsule()
+                    .fill(pillFill)
+                    .overlay(Capsule().strokeBorder(pillStroke, lineWidth: 0.7))
+            )
         }
-        // "Switch" alone is ambiguous with several rows on screen (audit A11Y-2).
         .accessibilityLabel(language.text(
             "Đổi sang \(accountForContextMenuAction(in: store.accounts, capturedID: targetID)?.displayName ?? "")",
             "Switch to \(accountForContextMenuAction(in: store.accounts, capturedID: targetID)?.displayName ?? "")"
         ))
-        .buttonStyle(.plain)
+        .buttonStyle(TactilePillButtonStyle())
         .pointingHandCursor()
         .disabled(store.isBusyForActions || store.isWorking)
         .opacity(store.isBusyForActions ? 0.6 : 1.0)
@@ -1537,20 +1789,19 @@ private struct PrismCompactAccountCard: View {
         return language.text("Chuyển sang tài khoản này", "Switch to this account")
     }
 
-    /// Explicit row state so users don't infer from 0% bars alone.
     private var rowStatus: (text: String, tint: Color)? {
         if account.archived {
-            return (language.text("Đã cất · không tự chuyển", "Archived · excluded from auto-switch"), PrismTheme.textSecondary)
+            return (language.text("Đã cất · không tự chuyển", "Archived · excluded from auto-switch"), PrismTheme.popoverTextSecondary)
         }
         if account.isActive { return nil }
         if account.requiresLogin {
-            return (language.text("Cần đăng nhập", "Needs Login"), PrismTheme.amber)
+            return (language.text("Cần đăng nhập", "Needs Login"), PrismTheme.statusWarn)
         }
         if account.requiresLocalRecovery {
-            return (language.text("Cần phục hồi", "Needs recovery"), PrismTheme.ruby)
+            return (language.text("Cần phục hồi", "Needs recovery"), PrismTheme.statusError)
         }
         if account.hasTransientUsageError {
-            return (language.text("Quota tạm thời lỗi", "Quota unavailable"), PrismTheme.amber)
+            return (language.text("Quota tạm thời lỗi", "Quota unavailable"), PrismTheme.statusWarn)
         }
         if !account.isUsableForSwitch {
             if account.restingHasBankedReset {
@@ -1562,7 +1813,7 @@ private struct PrismCompactAccountCard: View {
         if account.hasDeferredAccessTokenRefresh {
             return (
                 language.text("Chưa xác minh · vẫn Đổi", "Unverified · still switchable"),
-                PrismTheme.textSecondary
+                PrismTheme.popoverTextSecondary
             )
         }
         return nil
@@ -1579,7 +1830,7 @@ private struct PrismCompactAccountCard: View {
             )
         }
         guard let window = account.quotaWindowsForSwitch.min(by: { $0.resetAt.value < $1.resetAt.value }) else {
-            return (language.text("Hết quota", "Out of quota"), PrismTheme.textSecondary)
+            return (language.text("Hết quota", "Out of quota"), PrismTheme.popoverTextSecondary)
         }
         let kind: QuotaResetWindowKind = {
             if let weekly = account.usage?.weekly,
@@ -1598,9 +1849,7 @@ private struct PrismCompactAccountCard: View {
     }
 }
 
-/// Data-age chip for quota surfaces. Warns once the reading is older than the
-/// same 10-minute threshold the notch badge uses, and says so when there is no
-/// reading at all instead of leaving the bars unexplained (audit QTA-1).
+/// Data-age chip for quota surfaces. Warns once the reading is older than 10 minutes.
 struct QuotaFreshnessLabel: View {
     let fetchedAt: Date?
     @EnvironmentObject private var language: LanguageStore
@@ -1651,9 +1900,7 @@ struct QuotaRunway {
     }
 }
 
-/// Thin runway bar: green when the window outlives its reset, orange when the
-/// forecast says it will not. Low-confidence estimates stay muted so a
-/// two-sample guess cannot look like a verdict.
+/// Thin runway bar: green when the window outlives its reset, orange when it runs out early.
 struct QuotaRunwayBar: View {
     let runway: QuotaRunway
     @EnvironmentObject private var language: LanguageStore
@@ -1672,7 +1919,7 @@ struct QuotaRunwayBar: View {
         return VStack(alignment: .leading, spacing: 3) {
             GeometryReader { geometry in
                 ZStack(alignment: .leading) {
-                    Capsule().fill(PrismTheme.surfaceFill)
+                    Capsule().fill(PrismTheme.trackFill)
                     Capsule()
                         .fill(tint.opacity(0.85))
                         .frame(width: max(4, geometry.size.width * runway.fraction))

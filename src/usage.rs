@@ -650,6 +650,13 @@ impl UsageResponse {
             subject: None,
             name: None,
             plan_label: normalize_plan_label(self.plan_type.as_deref()),
+            workspace_id: self
+                .account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            workspace_name: None,
         }))
     }
 
@@ -781,6 +788,23 @@ fn snapshot_auth(snapshot: &SnapshotBlob) -> Result<SnapshotAuth> {
         .filter(|value| !value.is_empty())
         .context("auth.json did not contain tokens.access_token")?
         .to_owned();
+    let id_token = tokens
+        .get("id_token")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let account_id = tokens
+        .get("account_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            id_token
+                .as_deref()
+                .and_then(|token| crate::identity::parse_identity_from_id_token(token).ok())
+                .and_then(|identity| identity.workspace_id)
+        });
     Ok(SnapshotAuth {
         access_token,
         refresh_token: tokens
@@ -788,16 +812,8 @@ fn snapshot_auth(snapshot: &SnapshotBlob) -> Result<SnapshotAuth> {
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
             .map(str::to_owned),
-        id_token: tokens
-            .get("id_token")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned),
-        account_id: tokens
-            .get("account_id")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned),
+        id_token,
+        account_id,
         last_refresh: parse_last_refresh(root.get("last_refresh").and_then(Value::as_str))?,
         changed: false,
     })
@@ -1171,6 +1187,10 @@ fn normalize_plan_label(raw: Option<&str>) -> Option<String> {
         "pro" => "Pro".to_owned(),
         "pro lite" => "Pro Lite".to_owned(),
         "free" => "Free".to_owned(),
+        "team" => "Team".to_owned(),
+        "business" => "Business".to_owned(),
+        "enterprise" => "Enterprise".to_owned(),
+        "edu" => "Edu".to_owned(),
         other => other
             .split_whitespace()
             .map(|word| {
@@ -1198,6 +1218,10 @@ fn merge_identity(base: &DisplayIdentity, fetched: Option<DisplayIdentity>) -> D
         subject: base.subject.clone(),
         name: base.name.clone(),
         plan_label: fetched.plan_label.or_else(|| base.plan_label.clone()),
+        workspace_id: fetched.workspace_id.or_else(|| base.workspace_id.clone()),
+        workspace_name: fetched
+            .workspace_name
+            .or_else(|| base.workspace_name.clone()),
     }
 }
 

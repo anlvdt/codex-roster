@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// Deep-dive operations panel — diagnostics and actions that the notch does not show.
-/// Intentionally omits live quota gauges, roster grid, and auto-switch toggles (those live on the notch).
+/// Deep-dive operations panel — diagnostics and actions that the menu bar popover does not show.
+/// Intentionally omits the full roster grid and auto-switch toggles (those live in the menu bar popover).
 struct OperationsView: View {
     @EnvironmentObject private var store: AccountStore
     @EnvironmentObject private var language: LanguageStore
@@ -54,8 +54,8 @@ struct OperationsView: View {
             Label(language.text("Vận hành", "Operations"), systemImage: "wrench.and.screwdriver")
                 .font(RosterSecondaryChrome.title)
             Text(language.text(
-                "Thông tin sâu hơn notch: việc nên làm, trạng thái vận hành, dịch vụ, radar reset và token cục bộ.",
-                "Deeper than the notch: recommended actions, ops status, service health, reset radar, and local token use."
+                "Thông tin sâu hơn menu bar: việc nên làm, trạng thái vận hành, dịch vụ, radar reset và token cục bộ.",
+                "Deeper than the menu bar popover: recommended actions, ops status, service health, reset radar, and local token use."
             ))
             .font(RosterSecondaryChrome.caption)
             .foregroundStyle(.secondary)
@@ -83,8 +83,8 @@ struct OperationsView: View {
                         Text(language.text("Không có việc khẩn", "Nothing urgent"))
                             .font(RosterSecondaryChrome.section)
                         Text(language.text(
-                            "Quota và phiên đang ổn. Dùng notch để chuyển tài khoản nhanh khi cần.",
-                            "Quota and session look fine. Use the notch for quick switches when needed."
+                            "Quota và phiên đang ổn. Dùng biểu tượng trên thanh menu để chuyển tài khoản nhanh khi cần.",
+                            "Quota and session look fine. Use the menu bar item for quick switches when needed."
                         ))
                         .font(RosterSecondaryChrome.caption)
                         .foregroundStyle(.secondary)
@@ -119,8 +119,8 @@ struct OperationsView: View {
                 }
             }
             Text(language.text(
-                "Chi tiết từng tài khoản và thanh quota nằm trên notch — đây chỉ là số liệu tổng.",
-                "Per-account details and quota bars stay on the notch — this is a count-only snapshot."
+                "Chi tiết từng tài khoản và thanh quota nằm trong bảng điều khiển trên thanh menu — đây chỉ là số liệu tổng.",
+                "Per-account details and quota bars live in the menu bar popover — this is a count-only snapshot."
             ))
             .font(RosterSecondaryChrome.footnote)
             .foregroundStyle(.secondary)
@@ -298,6 +298,11 @@ private struct OperationsAccountDetail: View {
                 CopyEmailButton(email: account.email)
             }
             if let plan = account.planLabel { Text(plan).foregroundStyle(.secondary) }
+            if let workspace = account.displayWorkspaceBadge {
+                Label(workspace, systemImage: "building.2")
+                    .font(RosterSecondaryChrome.callout)
+                    .foregroundStyle(.secondary)
+            }
             if account.archived {
                 Label(language.text("Đã cất", "Archived"), systemImage: "archivebox")
             }

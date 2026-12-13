@@ -428,6 +428,8 @@ mod tests {
             subject: Some("account-a".into()),
             name: None,
             plan_label: None,
+            workspace_id: None,
+            workspace_name: None,
         }
     }
     fn setup() -> tempfile::TempDir {

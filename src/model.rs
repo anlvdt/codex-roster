@@ -92,19 +92,59 @@ pub struct SnapshotFile {
     pub bytes_base64: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DisplayIdentity {
     pub email: String,
     pub subject: Option<String>,
     pub name: Option<String>,
     pub plan_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_name: Option<String>,
+}
+
+pub(crate) fn normalized_workspace_id(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+pub(crate) fn plan_workspace_band(plan_label: Option<&str>) -> Option<&'static str> {
+    let normalized = plan_label?.replace(['-', '_'], " ");
+    let normalized = normalized.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return None;
+    }
+    match normalized.as_str() {
+        "free" | "go" | "plus" | "pro" | "pro lite" => Some("personal"),
+        "business" => Some("business"),
+        "team" => Some("team"),
+        "enterprise" => Some("enterprise"),
+        "edu" | "k12" => Some("edu"),
+        _ => None,
+    }
 }
 
 impl DisplayIdentity {
     pub fn matches(&self, other: &Self) -> bool {
-        match (&self.subject, &other.subject) {
+        let user_matches = match (&self.subject, &other.subject) {
             (Some(left), Some(right)) => left == right,
             _ => self.email.eq_ignore_ascii_case(&other.email),
+        };
+        if !user_matches {
+            return false;
+        }
+        match (
+            normalized_workspace_id(self.workspace_id.as_deref()),
+            normalized_workspace_id(other.workspace_id.as_deref()),
+        ) {
+            (Some(left), Some(right)) => left == right,
+            _ => match (
+                plan_workspace_band(self.plan_label.as_deref()),
+                plan_workspace_band(other.plan_label.as_deref()),
+            ) {
+                (Some(left), Some(right)) => left == right,
+                _ => true,
+            },
         }
     }
 }
@@ -119,6 +159,19 @@ mod tests {
             subject: subject.map(str::to_owned),
             name: None,
             plan_label: None,
+            workspace_id: None,
+            workspace_name: None,
+        }
+    }
+
+    fn workspace_identity(
+        email: &str,
+        subject: Option<&str>,
+        workspace_id: Option<&str>,
+    ) -> DisplayIdentity {
+        DisplayIdentity {
+            workspace_id: workspace_id.map(str::to_owned),
+            ..identity(email, subject)
         }
     }
 
@@ -139,6 +192,50 @@ mod tests {
             !identity("person@example.com", Some("sub-1"))
                 .matches(&identity("other@example.com", None))
         );
+    }
+
+    #[test]
+    fn matches_distinguishes_distinct_workspaces_for_same_subject() {
+        let personal = workspace_identity("person@example.com", Some("sub-1"), Some("ws-personal"));
+        let business = workspace_identity("person@example.com", Some("sub-1"), Some("ws-business"));
+        let same_business =
+            workspace_identity("person@example.com", Some("sub-1"), Some("ws-business"));
+        let legacy_none = workspace_identity("person@example.com", Some("sub-1"), None);
+
+        assert!(!personal.matches(&business));
+        assert!(business.matches(&same_business));
+        assert!(business.matches(&legacy_none));
+        assert!(legacy_none.matches(&personal));
+    }
+
+    #[test]
+    fn matches_separates_free_team_and_business_bands_when_workspace_id_missing() {
+        let free = DisplayIdentity {
+            plan_label: Some("Free".to_owned()),
+            ..identity("person@example.com", Some("sub-1"))
+        };
+        let plus = DisplayIdentity {
+            plan_label: Some("Plus".to_owned()),
+            ..identity("person@example.com", Some("sub-1"))
+        };
+        let pro = DisplayIdentity {
+            plan_label: Some("Pro".to_owned()),
+            ..identity("person@example.com", Some("sub-1"))
+        };
+        let team = DisplayIdentity {
+            plan_label: Some("Team".to_owned()),
+            ..identity("person@example.com", Some("sub-1"))
+        };
+        let business = DisplayIdentity {
+            plan_label: Some("Business".to_owned()),
+            ..identity("person@example.com", Some("sub-1"))
+        };
+
+        assert!(!free.matches(&team));
+        assert!(!free.matches(&business));
+        assert!(!team.matches(&business));
+        assert!(plus.matches(&pro));
+        assert!(free.matches(&plus));
     }
 
     #[test]
@@ -167,6 +264,8 @@ mod tests {
             name: None,
             custom_label: None,
             plan_label: None,
+            workspace_id: None,
+            workspace_name: None,
             secret_key: "secret-key".to_owned(),
             created_at: time::OffsetDateTime::UNIX_EPOCH,
             updated_at: time::OffsetDateTime::UNIX_EPOCH,
@@ -287,6 +386,10 @@ pub struct SavedAccountMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_label: Option<String>,
     pub plan_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_name: Option<String>,
     pub secret_key: String,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
@@ -316,6 +419,10 @@ pub struct AccountView {
     pub name: Option<String>,
     pub custom_label: Option<String>,
     pub plan_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_name: Option<String>,
     pub environment: EnvironmentKind,
     pub is_active: bool,
     /// CLI JSON only: RFC3339 strings instead of the legacy 9-integer array.
@@ -852,6 +959,10 @@ pub struct ProviderAccountView {
     pub name: Option<String>,
     pub custom_label: Option<String>,
     pub plan_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_name: Option<String>,
     pub environment: EnvironmentKind,
     pub is_active: bool,
     #[serde(with = "time::serde::rfc3339")]

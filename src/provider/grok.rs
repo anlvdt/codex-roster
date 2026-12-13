@@ -111,6 +111,8 @@ fn identity_from_value(value: &Value) -> DisplayIdentity {
         subject,
         name,
         plan_label,
+        workspace_id: None,
+        workspace_name: None,
     }
 }
 

@@ -1,35 +1,33 @@
 import SwiftUI
 
-/// Deep-dive operations panel — diagnostics and actions that the menu bar popover does not show.
-/// Intentionally omits the full roster grid and auto-switch toggles (those live in the menu bar popover).
+/// What needs doing, what the app did by itself, and usage that the popover has no room for.
+/// Account rows live in the popover; quota checks and switches live in the Automation pane.
 struct OperationsView: View {
     @EnvironmentObject private var store: AccountStore
     @EnvironmentObject private var language: LanguageStore
     @State private var selection: UUID?
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: RosterSecondaryChrome.sectionSpacing) {
-                header
-
-                nextActionSection
-
-                attentionSummary
-
-                opsStatusSection
-
-                OpenAIStatusCard()
-
-                GlobalResetOutlookCard()
-
-                TokenUsageOverview()
-                    .padding(14)
-                    .background(RosterSecondaryChrome.cardFill, in: RoundedRectangle(cornerRadius: RosterSecondaryChrome.cardRadius))
+        Form {
+            Section {
+                NextActionBanner(
+                    selection: $selection,
+                    action: NextAction.resolve(in: store),
+                    reloginAll: { accounts in
+                        NotificationCenter.default.post(name: .showReloginAccount, object: accounts.map(\.id))
+                    }
+                )
             }
-            .rosterSecondaryPadding()
-            .frame(maxWidth: .infinity, alignment: .leading)
+            accountSection
+            activitySection
+            OpenAIStatusSection()
+            ResetOutlookSection()
+            if let history = store.quotaHistory, !history.samples.isEmpty {
+                Section { QuotaHistorySparkline(samples: history.samples, height: 56) }
+            }
+            TokenUsageSections()
         }
-        .rosterSecondaryContent()
+        .formStyle(.grouped)
         .sheet(isPresented: Binding(
             get: { selection != nil },
             set: { if !$0 { selection = nil } }
@@ -49,202 +47,48 @@ struct OperationsView: View {
         }
     }
 
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Label(language.text("Vận hành", "Operations"), systemImage: "wrench.and.screwdriver")
-                .font(RosterSecondaryChrome.title)
-            Text(language.text(
-                "Thông tin sâu hơn menu bar: việc nên làm, trạng thái vận hành, dịch vụ, radar reset và token cục bộ.",
-                "Deeper than the menu bar popover: recommended actions, ops status, service health, reset radar, and local token use."
-            ))
-            .font(RosterSecondaryChrome.caption)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-        }
+    private var accountSection: some View {
+        let accounts = store.accounts.filter { !$0.archived }
+        let signIn = accounts.filter { $0.triage == .needsAction && $0.requiresLogin }.count
+        let banked = accounts.filter(\.restingHasBankedReset).count
+        let unverified = accounts.filter(\.hasDeferredAccessTokenRefresh).count
+        var figures = [
+            (title: language.text("Sẵn sàng chuyển", "Ready to switch"), value: "\(accounts.filter { $0.triage == .ready }.count)"),
+            (title: language.text("Đang nghỉ", "Resting"), value: "\(accounts.filter { $0.triage == .resting }.count)"),
+        ]
+        if signIn > 0 { figures.append((language.text("Cần đăng nhập", "Need sign-in"), "\(signIn)")) }
+        if banked > 0 { figures.append((language.text("Có reset dự phòng", "Banked reset"), "\(banked)")) }
+        if unverified > 0 { figures.append((language.text("Chưa xác minh", "Unverified"), "\(unverified)")) }
+        return Section(language.text("Tài khoản", "Accounts")) { OperationsFigureRow(figures: figures) }
     }
 
-    private var nextActionSection: some View {
-        let action = NextAction.resolve(in: store)
-        return Group {
-            if !action.isAllClear {
-                NextActionBanner(
-                    selection: $selection,
-                    action: action,
-                    reloginAll: { accounts in
-                        NotificationCenter.default.post(name: .showReloginAccount, object: accounts.map(\.id))
-                    }
-                )
-            } else {
-                HStack(spacing: 10) {
-                    Image(systemName: "checkmark.seal.fill")
-                        .font(RosterSecondaryChrome.iconLarge)
-                        .foregroundStyle(PrismTheme.statusOK)
+    /// What the app did by itself. Left out while there is nothing to report.
+    @ViewBuilder
+    private var activitySection: some View {
+        let events = activityEvents
+        let sessions = store.status?.activity.flatMap { $0.hasSignal ? $0 : nil }
+        if !events.isEmpty || sessions != nil {
+            Section(language.text("Hoạt động gần đây", "Recent activity")) {
+                ForEach(events, id: \.title) { event in
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(language.text("Không có việc khẩn", "Nothing urgent"))
-                            .font(RosterSecondaryChrome.section)
-                        Text(language.text(
-                            "Quota và phiên đang ổn. Dùng biểu tượng trên thanh menu để chuyển tài khoản nhanh khi cần.",
-                            "Quota and session look fine. Use the menu bar item for quick switches when needed."
-                        ))
-                        .font(RosterSecondaryChrome.caption)
-                        .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(14)
-                .background(PrismTheme.statusOK.opacity(0.10), in: RoundedRectangle(cornerRadius: RosterSecondaryChrome.cardRadius))
-            }
-        }
-    }
-
-    private var attentionSummary: some View {
-        let ready = store.accounts.filter { $0.triage == .ready }.count
-        let needsLogin = store.accounts.filter { $0.triage == .needsAction && $0.requiresLogin }.count
-        let resting = store.accounts.filter { $0.triage == .resting }.count
-        let banked = store.accounts.filter(\.restingHasBankedReset).count
-        let deferred = store.accounts.filter(\.hasDeferredAccessTokenRefresh).count
-
-        return VStack(alignment: .leading, spacing: RosterSecondaryChrome.blockSpacing) {
-            Text(language.text("Tóm tắt danh bạ", "Roster snapshot"))
-                .font(RosterSecondaryChrome.section)
-            HStack(spacing: 8) {
-                opsChip(language.text("Sẵn sàng \(ready)", "Ready \(ready)"), tint: PrismTheme.statusOK)
-                opsChip(language.text("Đăng nhập \(needsLogin)", "Login \(needsLogin)"), tint: needsLogin > 0 ? PrismTheme.statusWarn : PrismTheme.labelSecondary)
-                opsChip(language.text("Nghỉ \(resting)", "Resting \(resting)"), tint: PrismTheme.titanium)
-                if banked > 0 {
-                    opsChip(language.text("Dự phòng \(banked)", "Banked \(banked)"), tint: PrismTheme.warning)
-                }
-                if deferred > 0 {
-                    opsChip(language.text("Chưa xác minh \(deferred)", "Unverified \(deferred)"), tint: .secondary)
-                }
-            }
-            Text(language.text(
-                "Chi tiết từng tài khoản và thanh quota nằm trong bảng điều khiển trên thanh menu — đây chỉ là số liệu tổng.",
-                "Per-account details and quota bars live in the menu bar popover — this is a count-only snapshot."
-            ))
-            .font(RosterSecondaryChrome.footnote)
-            .foregroundStyle(.secondary)
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RosterSecondaryChrome.cardFill, in: RoundedRectangle(cornerRadius: RosterSecondaryChrome.cardRadius))
-    }
-
-    private var opsStatusSection: some View {
-        VStack(alignment: .leading, spacing: RosterSecondaryChrome.blockSpacing) {
-            Text(language.text("Trạng thái vận hành", "Ops status"))
-                .font(RosterSecondaryChrome.section)
-
-            if let resume = store.sessionResumeCaption {
-                opsStatusRow(
-                    icon: "arrow.uturn.backward.circle",
-                    title: language.text("Tự tiếp tục", "Auto-resume"),
-                    detail: resume
-                )
-            }
-            if let phase = store.switchPhaseMessage {
-                opsStatusRow(
-                    icon: "arrow.left.arrow.right.circle",
-                    title: language.text("Chuyển phiên", "Account switch"),
-                    detail: phase
-                )
-            }
-            if let auto = store.autoSwitchState {
-                opsStatusRow(
-                    icon: "bolt.horizontal.circle",
-                    title: language.text("Tự chuyển", "Auto-switch"),
-                    detail: autoSwitchDetail(auto)
-                )
-            }
-            if let backup = store.backupStatusMessage {
-                opsStatusRow(
-                    icon: "externaldrive.badge.timemachine",
-                    title: language.text("Sao lưu", "Backup"),
-                    detail: backup
-                )
-            }
-            if let last = store.lastQuotaRefreshAt {
-                opsStatusRow(
-                    icon: "clock.arrow.circlepath",
-                    title: language.text("Quota gần nhất", "Last quota refresh"),
-                    detail: last.formatted(date: .abbreviated, time: .shortened)
-                )
-            }
-            if store.sessionResumeCaption == nil,
-               store.switchPhaseMessage == nil,
-               store.autoSwitchState == nil,
-               store.backupStatusMessage == nil,
-               store.lastQuotaRefreshAt == nil {
-                Text(language.text(
-                    "Chưa có sự kiện vận hành gần đây.",
-                    "No recent operations events."
-                ))
-                .font(RosterSecondaryChrome.caption)
-                .foregroundStyle(.secondary)
-            }
-
-            HStack(spacing: 8) {
-                Button {
-                    store.runUsageWindowCheck()
-                } label: {
-                    HStack(spacing: 5) {
-                        if store.isWorking || store.isBusyForActions {
-                            ProgressView().controlSize(.mini)
-                        }
-                        Text(language.text("Kiểm tra ngay", "Run refresh check"))
+                        Text(event.title)
+                        Text(event.detail)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                .controlSize(.small)
-                .disabled(store.isBusyForActions || store.isCheckingAutoSwitch)
-
-                if store.autoSwitchWhenExhausted {
-                    Button {
-                        store.runAutoSwitchCheck()
-                    } label: {
-                        HStack(spacing: 5) {
-                            if store.isCheckingAutoSwitch {
-                                ProgressView().controlSize(.mini)
-                            }
-                            Text(language.text("Kiểm tra & chuyển", "Check & switch"))
-                        }
-                    }
-                    .controlSize(.small)
-                    .disabled(store.isBusyForActions || store.isCheckingAutoSwitch)
-                }
-                Spacer()
+                if let sessions { CodexActivityRows(activity: sessions) }
             }
-            .padding(.top, 4)
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RosterSecondaryChrome.cardFill, in: RoundedRectangle(cornerRadius: RosterSecondaryChrome.cardRadius))
     }
 
-    private func opsChip(_ text: String, tint: Color) -> some View {
-        Text(text)
-            .font(RosterSecondaryChrome.footnote.weight(.semibold))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(tint.opacity(0.12), in: Capsule())
-    }
-
-    private func opsStatusRow(icon: String, title: String, detail: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: icon)
-                .font(RosterSecondaryChrome.body)
-                .foregroundStyle(PrismTheme.accent)
-                .frame(width: 18)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(RosterSecondaryChrome.caption.weight(.semibold))
-                Text(detail)
-                    .font(RosterSecondaryChrome.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 0)
-        }
+    private var activityEvents: [(title: String, detail: String)] {
+        [
+            (language.text("Tự tiếp tục phiên", "Resuming sessions"), store.sessionResumeCaption),
+            (language.text("Chuyển tài khoản", "Switching accounts"), store.switchPhaseMessage),
+            (language.text("Tự chuyển tài khoản", "Automatic switching"), store.autoSwitchState.map(autoSwitchDetail)),
+            (language.text("Sao lưu", "Backup"), store.backupStatusMessage),
+        ].compactMap { title, detail in detail.map { (title, $0) } }
     }
 
     private func autoSwitchDetail(_ state: AutoSwitchState) -> String {

@@ -205,8 +205,8 @@ struct QuotaHistorySparkline: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 } else {
-                    LegendDot(color: PrismTheme.accent, label: "5H")
-                    LegendDot(color: PrismTheme.emerald, label: language.text("Tuần", "Wk"))
+                    LegendDot(color: TimelinePalette.quota, label: language.text("5 giờ", "5-hour"))
+                    LegendDot(color: PrismTheme.emerald, label: language.text("Tuần", "Weekly"))
                 }
             }
 
@@ -218,7 +218,7 @@ struct QuotaHistorySparkline: View {
                         .fill(Color.primary.opacity(0.04))
                     if plotted.count >= 2 {
                         path(for: \.fiveRemaining, in: width, height: height)
-                            .stroke(PrismTheme.accent, style: StrokeStyle(lineWidth: 1.5, lineJoin: .round))
+                            .stroke(TimelinePalette.quota, style: StrokeStyle(lineWidth: 1.5, lineJoin: .round))
                         path(for: \.weekRemaining, in: width, height: height)
                             .stroke(PrismTheme.emerald, style: StrokeStyle(lineWidth: 1.5, lineJoin: .round))
                     } else {
@@ -287,77 +287,40 @@ private struct LegendDot: View {
     }
 }
 
-// MARK: - Live activity strip
+// MARK: - Live sessions
 
-struct CodexActivityStrip: View {
+struct CodexActivityRows: View {
     @EnvironmentObject private var language: LanguageStore
-    let activity: CodexActivitySummary?
+    let activity: CodexActivitySummary
 
     var body: some View {
-        if let activity, activity.hasSignal {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Image(systemName: "waveform.path.ecg")
-                        .font(RosterSecondaryChrome.caption)
-                        .foregroundStyle(activity.working > 0 ? PrismTheme.accent : .secondary)
-                    Text(language.text("Phiên Codex", "Codex sessions"))
-                        .font(RosterSecondaryChrome.caption.weight(.medium))
-                    Spacer()
-                    Text(activityCaption(activity))
-                        .font(RosterSecondaryChrome.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                if !activity.entries.isEmpty {
-                    VStack(alignment: .leading, spacing: 3) {
-                        ForEach(activity.entries.prefix(4)) { entry in
-                            HStack(spacing: 6) {
-                                Text(glyph(for: entry.kind))
-                                    .font(RosterSecondaryChrome.micro)
-                                    .foregroundStyle(tint(for: entry.kind))
-                                Text(entry.label)
-                                    .font(RosterSecondaryChrome.caption)
-                                    .lineLimit(1)
-                                Spacer(minLength: 0)
-                                if let detail = entry.detail {
-                                    Text(detail)
-                                        .font(RosterSecondaryChrome.micro)
-                                        .foregroundStyle(.tertiary)
-                                        .lineLimit(1)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            .padding(12)
-            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 12))
+        LabeledContent(language.text("Phiên Codex", "Codex sessions"), value: summary)
             .help(language.text(
-                "▶ đang chạy · ? chờ bạn · ○ idle. Ước lượng từ process + rollout gần đây.",
-                "▶ working · ? waiting · ○ idle. Estimated from processes + recent rollouts."
+                "Ước lượng từ process và rollout gần đây.",
+                "Estimated from processes and recent rollouts."
             ))
+        ForEach(activity.entries.prefix(4)) { entry in
+            LabeledContent {
+                Text(state(entry.kind))
+            } label: {
+                Text(entry.label).lineLimit(1).truncationMode(.middle)
+                if let detail = entry.detail { Text(detail).lineLimit(1) }
+            }
         }
     }
 
-    private func activityCaption(_ activity: CodexActivitySummary) -> String {
-        language.text(
-            "▶\(activity.working) · ?\(activity.waiting) · ○\(activity.idle)",
-            "▶\(activity.working) · ?\(activity.waiting) · ○\(activity.idle)"
-        )
+    private var summary: String {
+        let parts = [("working", activity.working), ("waiting", activity.waiting), ("idle", activity.idle)]
+            .filter { $0.1 > 0 }
+            .map { "\($0.1) \(state($0.0).lowercased())" }
+        return parts.isEmpty ? language.text("ChatGPT đang mở", "ChatGPT is open") : parts.joined(separator: ", ")
     }
 
-    private func glyph(for kind: String) -> String {
+    private func state(_ kind: String) -> String {
         switch kind {
-        case "working": return "▶"
-        case "waiting": return "?"
-        default: return "○"
-        }
-    }
-
-    private func tint(for kind: String) -> Color {
-        switch kind {
-        case "working": return PrismTheme.accent
-        case "waiting": return PrismTheme.warning
-        default: return .secondary
+        case "working": language.text("Đang chạy", "Running")
+        case "waiting": language.text("Chờ bạn", "Waiting for you")
+        default: language.text("Đang nghỉ", "Idle")
         }
     }
 }

@@ -291,11 +291,14 @@ where
         let settings = load_settings(&self.env.app_data_dir)?;
         // No current known window and no usable credits means the live probe
         // failed (for example an expired access token, which Roster deliberately
-        // does not refresh) or the cached windows already reset. Say so instead
-        // of claiming the active account has quota (audit S2).
-        if !has_usable_credits(active.usage.as_ref(), now)
-            && !has_current_five_hour_window(active.usage.as_ref(), now)
-        {
+        // does not refresh) or the cached windows already reset. A stale-red
+        // active account (older than ACTIVE_USAGE_STALE_MINUTES or carrying a
+        // blocking error) still proceeds to candidate lookup so we can move off
+        // it automatically instead of stalling on `usage_unknown`.
+        let active_stale_red = active_usage_is_stale_red(&active, now);
+        let active_unknown = !has_usable_credits(active.usage.as_ref(), now)
+            && !has_current_five_hour_window(active.usage.as_ref(), now);
+        if active_unknown && !active_stale_red {
             let mut output = auto_switch_output(
                 enabled,
                 // A distinct status: `active_has_quota` made the app treat an
@@ -320,7 +323,7 @@ where
         let activity_idle = activity.working == 0 && activity.waiting == 0;
         let proactive =
             proactive_switch_allowed(active.usage.as_ref(), &settings, activity_idle, now);
-        if !is_exhausted_for_switch(active.usage.as_ref(), now) && !proactive {
+        if !active_stale_red && !is_exhausted_for_switch(active.usage.as_ref(), now) && !proactive {
             let mut output = auto_switch_output(
                 enabled,
                 "active_has_quota",
@@ -445,18 +448,43 @@ where
             if let Some(candidate) =
                 self.revalidated_auto_switch_candidate(cached.id, &active, &settings, now)
             {
+                let detail =
+                    if active_stale_red && !is_exhausted_for_switch(active.usage.as_ref(), now) {
+                        Some(
+                        "Active account quota update is stale; switching to next usable account."
+                            .to_owned(),
+                    )
+                    } else {
+                        None
+                    };
                 let mut output = auto_switch_output(
                     enabled,
                     "ready",
                     Some(active.id),
                     Some(candidate.id),
                     Some(account_display_name(&candidate)),
-                    None,
+                    detail,
                 );
                 // Explain the pick before the switch happens, not only after.
                 output.candidate_switch_score = switch_score_breakdown(&candidate, now);
                 return Ok(output);
             }
+        }
+
+        if active_unknown {
+            let mut output = auto_switch_output(
+                enabled,
+                "usage_unknown",
+                Some(active.id),
+                None,
+                None,
+                Some(
+                    "Quota is unknown for the active account and no eligible replacement is ready."
+                        .to_owned(),
+                ),
+            );
+            output.usage_unknown = true;
+            return Ok(output);
         }
 
         // A banked reset is valuable but not immediately usable quota. OpenAI's
@@ -540,7 +568,9 @@ where
                 None,
             ));
         };
-        if !is_exhausted_for_switch(active.usage.as_ref(), now) {
+        if !is_exhausted_for_switch(active.usage.as_ref(), now)
+            && !active_usage_is_stale_red(active, now)
+        {
             // Active may have recovered quota between check and apply.
             return Ok(auto_switch_output(
                 enabled,
@@ -2604,6 +2634,26 @@ fn cached_usage_is_fresh(
 /// all-exhausted decide from mass AT-probing the roster every 60s.
 const EXHAUSTED_USAGE_PROBE_BACKOFF: time::Duration = time::Duration::minutes(10);
 
+/// Matches macOS `MenuBarQuotaSnapshot.staleAfterSeconds` (10 minutes) and the
+/// red `Updated >10m ago` warning shown for the active account.
+const ACTIVE_USAGE_STALE_MINUTES: i64 = 10;
+
+/// True when the active account shows a red stale update (last fetch older than
+/// `ACTIVE_USAGE_STALE_MINUTES`) or a blocking usage error. An account with no
+/// usage yet and no blocking error stays `usage_unknown`.
+fn active_usage_is_stale_red(active: &AccountView, now: OffsetDateTime) -> bool {
+    if active
+        .usage_error
+        .as_deref()
+        .is_some_and(usage_error_blocks_activation)
+    {
+        return true;
+    }
+    active.usage.as_ref().is_some_and(|usage| {
+        now - usage.fetched_at > time::Duration::minutes(ACTIVE_USAGE_STALE_MINUTES)
+    })
+}
+
 /// Decide already re-probed the live account; apply skips a second network
 /// probe when that cache is younger than the decide→quit→apply hop.
 const RECENT_LIVE_PROBE_WINDOW: time::Duration = time::Duration::seconds(20);
@@ -3373,6 +3423,52 @@ mod tests {
         let mut archived = stale.clone();
         archived.archived = true;
         assert!(classify_dead_account(&archived, now, 14).is_none());
+    }
+
+    #[test]
+    fn active_usage_is_stale_red_flags_old_fetch_and_blocking_errors() {
+        let now = OffsetDateTime::now_utc();
+        let fresh = dead_candidate(
+            "fresh@example.com",
+            "Plus",
+            "",
+            Some(usage_with(
+                Some(window_view(80, 3)),
+                Some(window_view(70, 48)),
+                None,
+                ACTIVE_USAGE_STALE_MINUTES - 1,
+            )),
+        );
+        assert!(!active_usage_is_stale_red(&fresh, now));
+
+        let unprobed = dead_candidate("new@example.com", "Plus", "", None);
+        assert!(!active_usage_is_stale_red(&unprobed, now));
+
+        let stale = dead_candidate(
+            "stale@example.com",
+            "Plus",
+            "",
+            Some(usage_with(
+                Some(window_view(100, 3)),
+                Some(window_view(90, 48)),
+                None,
+                ACTIVE_USAGE_STALE_MINUTES + 1,
+            )),
+        );
+        assert!(active_usage_is_stale_red(&stale, now));
+
+        let blocked = dead_candidate(
+            "blocked@example.com",
+            "Plus",
+            "Login required: refresh_token_invalidated",
+            Some(usage_with(
+                Some(window_view(100, 3)),
+                Some(window_view(90, 48)),
+                None,
+                1,
+            )),
+        );
+        assert!(active_usage_is_stale_red(&blocked, now));
     }
 
     #[test]
@@ -4790,6 +4886,50 @@ mod tests {
             None,
             "a failed swap must not record a cooldown"
         );
+    }
+
+    #[test]
+    fn auto_switch_replaces_stale_red_active_account_with_usable_candidate() {
+        let AutoSwitchSwap {
+            _temp,
+            app,
+            active_id,
+            candidate_id,
+        } = auto_switch_swap_fixture();
+        // Give the active account 100% cached quota, but stamp its fetch well
+        // past ACTIVE_USAGE_STALE_MINUTES so it reports a red stale update.
+        let stale_usage = usage_with(
+            Some(window_view(100, 4)),
+            Some(window_view(84, 72)),
+            None,
+            ACTIVE_USAGE_STALE_MINUTES + 20,
+        );
+        seed_cached_usage(&app, active_id, stale_usage);
+        // Mark the candidate's usage fresh & paid so decide/apply can pick it
+        // without hitting the network.
+        seed_cached_usage(&app, candidate_id, usable_switch_usage());
+
+        let decision = app.auto_switch(false).expect("decide auto-switch");
+        assert_eq!(
+            decision.status, "ready",
+            "unexpected decision: {decision:?}"
+        );
+        assert_eq!(decision.active_account_id, Some(active_id));
+        assert_eq!(decision.candidate_account_id, Some(candidate_id));
+        assert!(
+            decision
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("stale")),
+            "expected stale-switch detail, got {:?}",
+            decision.detail
+        );
+
+        let applied = app
+            .auto_switch_with_candidate(true, Some(candidate_id), true)
+            .expect("apply auto-switch");
+        assert_eq!(applied.status, "switched", "unexpected apply: {applied:?}");
+        assert_eq!(applied.candidate_account_id, Some(candidate_id));
     }
 
     #[test]

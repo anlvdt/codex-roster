@@ -154,3 +154,106 @@ private func segment(_ start: Double, _ end: Double, _ from: Double, _ to: Doubl
     let credits = UsageCredits(hasCredits: true, unlimited: true, balance: "", creditLimit: nil)
     #expect(format(account("b", five: 0, credits: credits)).title == "credits")
 }
+
+private func planFixture(
+    _ name: String,
+    plan: String?,
+    active: Bool = false,
+    archived: Bool = false,
+    fetchedMinutesAgo: TimeInterval = 0,
+    error: String? = nil,
+    primaryWindowKind: String = "five_hour"
+) -> SavedAccount {
+    let fetched = now.addingTimeInterval(-fetchedMinutesAgo * 60)
+    return SavedAccount(
+        id: UUID(),
+        provider: "open_ai",
+        email: "\(name)@example.invalid",
+        name: name,
+        customLabel: nil,
+        planLabel: plan,
+        environment: "macos",
+        isActive: active,
+        archived: archived,
+        usage: AccountUsage(
+            fetchedAt: RustDate(value: fetched),
+            fiveHour: UsageWindow(remainingPercent: 80, resetAt: RustDate(value: now.addingTimeInterval(3 * 3600))),
+            weekly: primaryWindowKind == "monthly"
+                ? nil
+                : UsageWindow(remainingPercent: 60, resetAt: RustDate(value: now.addingTimeInterval(72 * 3600))),
+            credits: nil,
+            bankedResets: nil,
+            subscriptionActiveUntil: nil,
+            lunaReserve: nil,
+            primaryWindowKind: primaryWindowKind
+        ),
+        usageError: error
+    )
+}
+
+@Test func sectionsSplitPaidPlansAndFreeAccountsClearly() {
+    let pro = planFixture("pro", plan: "Pro")
+    let plus = planFixture("plus", plan: "Plus")
+    let team = planFixture("team", plan: "Team")
+    let biz = planFixture("biz", plan: "Business")
+    let free = planFixture("free", plan: "Free", primaryWindowKind: "monthly")
+    let go = planFixture("go", plan: "Go", primaryWindowKind: "monthly")
+    let sections = RosterTimelineSection.sections(from: [pro, free, plus, team, go, biz], includeActive: false, now: now)
+    #expect(sections.map(\.kind) == [.ready, .readyFree])
+    #expect(sections[0].accounts.map(\.displayName) == ["pro", "plus", "team", "biz"])
+    #expect(sections[1].accounts.map(\.displayName) == ["free", "go"])
+}
+
+@Test func planBandClassifiesTiersAndMonthlyFallback() {
+    #expect(planFixture("a", plan: "Pro").planBand == .pro)
+    #expect(planFixture("b", plan: "Plus").planBand == .plus)
+    #expect(planFixture("c", plan: "Team").planBand == .team)
+    #expect(planFixture("d", plan: "Business").planBand == .business)
+    #expect(planFixture("e", plan: "Enterprise").planBand == .enterprise)
+    #expect(planFixture("f", plan: "Edu").planBand == .edu)
+    #expect(planFixture("g", plan: "Free").planBand == .free)
+    #expect(planFixture("h", plan: "Go").planBand == .free)
+    #expect(planFixture("i", plan: nil, primaryWindowKind: "monthly").planBand == .free)
+    #expect(planFixture("j", plan: "Go").planBand.shortBadge(planLabel: "Go") == "GO")
+    #expect(planFixture("k", plan: "Free").planBand.shortBadge(planLabel: "Free") == "FREE")
+}
+
+@Test func staleUpdateDetectionAndArchiveSuggestion() {
+    let freshActive = planFixture("fresh-active", plan: "Plus", active: true, fetchedMinutesAgo: 5)
+    let freshInactive = planFixture("fresh-inactive", plan: "Team", fetchedMinutesAgo: 15)
+    let archivedStale = planFixture("archived-stale", plan: "Plus", archived: true, fetchedMinutesAgo: 999)
+    #expect(StaleArchiveSuggestion.resolve(
+        accounts: [freshActive, freshInactive, archivedStale],
+        sortedReady: [freshInactive],
+        now: now
+    ) == nil)
+
+    let staleActive = planFixture("stale-active", plan: "Plus", active: true, fetchedMinutesAgo: 9118)
+    let staleFree = planFixture("stale-free", plan: "Free", fetchedMinutesAgo: 45, primaryWindowKind: "monthly")
+    let staleError = planFixture("stale-err", plan: "Team", fetchedMinutesAgo: 12, error: "temporary error")
+    let healthyPaid = planFixture("healthy-paid", plan: "Team", fetchedMinutesAgo: 2)
+    let healthyFree = planFixture("healthy-free", plan: "Free", fetchedMinutesAgo: 1, primaryWindowKind: "monthly")
+
+    let suggestion = StaleArchiveSuggestion.resolve(
+        accounts: [staleActive, staleFree, staleError, healthyPaid, healthyFree, archivedStale],
+        sortedReady: [healthyFree, healthyPaid, staleFree],
+        now: now
+    )
+    #expect(suggestion?.activeStale?.displayName == "stale-active")
+    #expect(suggestion?.inactiveStale.map(\.displayName) == ["stale-free", "stale-err"])
+    #expect(suggestion?.nextCandidate?.displayName == "healthy-paid")
+}
+
+@Test func staleAgeCopyFormatsMinutesHoursAndDays() {
+    #expect(TimelineCopy.staleAge(minutes: 0, .vietnamese) == "Vừa cập nhật")
+    #expect(TimelineCopy.staleAge(minutes: 0, .english) == "Updated just now")
+    #expect(TimelineCopy.staleAge(minutes: 15, .vietnamese) == "Cập nhật 15 phút trước")
+    #expect(TimelineCopy.staleAge(minutes: 15, .english) == "Updated 15m ago")
+    #expect(TimelineCopy.staleAge(minutes: 180, .vietnamese) == "Cập nhật 3 giờ trước")
+    #expect(TimelineCopy.staleAge(minutes: 180, .english) == "Updated 3h ago")
+    #expect(TimelineCopy.staleAge(minutes: 9118, .vietnamese) == "Cập nhật 6 ngày trước")
+    #expect(TimelineCopy.staleAge(minutes: 9118, .english) == "Updated 6d ago")
+    #expect(TimelineCopy.compactAge(minutes: 15, .vietnamese) == "15p")
+    #expect(TimelineCopy.compactAge(minutes: 180, .english) == "3h")
+    #expect(TimelineCopy.compactAge(minutes: 9118, .vietnamese) == "6ng")
+}

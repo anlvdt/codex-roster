@@ -199,7 +199,7 @@ enum QuotaOutlook: Equatable {
 
 /// Popover list sections, ordered by what the user needs to know.
 struct RosterTimelineSection: Identifiable, Equatable {
-    enum Kind: Equatable { case active, ready, waiting, needsAction, archived }
+    enum Kind: Equatable { case active, ready, readyFree, waiting, needsAction, archived }
 
     let kind: Kind
     let accounts: [SavedAccount]
@@ -216,10 +216,13 @@ struct RosterTimelineSection: Identifiable, Equatable {
     }
 
     /// `sorted` keeps the user's chosen order, except waiting accounts: those
-    /// always read soonest-back first. The active account has its own lane on
-    /// top, so it only joins the list while searching.
+    /// always read soonest-back first. Ready accounts are split into paid tiers
+    /// (Plus/Pro/Team) and Free/Go so the distinction is obvious at a glance.
+    /// The active account has its own lane on top, so it only joins the list
+    /// while searching.
     static func sections(from sorted: [SavedAccount], includeActive: Bool, now: Date) -> [Self] {
         let resting = sorted.filter { !$0.isActive || $0.archived }
+        let ready = resting.filter { $0.triage == .ready }
         let waiting = resting.filter { $0.triage == .resting }.enumerated().sorted { left, right in
             let l = QuotaTimeline.recoveryDate(of: left.element, now: now) ?? .distantFuture
             let r = QuotaTimeline.recoveryDate(of: right.element, now: now) ?? .distantFuture
@@ -227,10 +230,48 @@ struct RosterTimelineSection: Identifiable, Equatable {
         }.map(\.element)
         return [
             Self(kind: .active, accounts: includeActive ? sorted.filter { $0.isActive && !$0.archived } : []),
-            Self(kind: .ready, accounts: resting.filter { $0.triage == .ready }),
+            Self(kind: .ready, accounts: ready.filter { !$0.planBand.isFree }),
+            Self(kind: .readyFree, accounts: ready.filter { $0.planBand.isFree }),
             Self(kind: .waiting, accounts: waiting),
             Self(kind: .needsAction, accounts: resting.filter { $0.triage == .needsAction }),
             Self(kind: .archived, accounts: resting.filter { $0.triage == .archived }),
         ].filter { !$0.accounts.isEmpty }
+    }
+}
+
+/// Identifies accounts reporting a red stale update and picks the next healthy
+/// switch target so the popover can offer a one-click archive/switch suggestion.
+struct StaleArchiveSuggestion: Equatable {
+    let activeStale: SavedAccount?
+    let inactiveStale: [SavedAccount]
+    let nextCandidate: SavedAccount?
+
+    var allStaleAccounts: [SavedAccount] { (activeStale.map { [$0] } ?? []) + inactiveStale }
+    var allStaleIDs: Set<UUID> { Set(allStaleAccounts.map(\.id)) }
+
+    static func == (left: Self, right: Self) -> Bool {
+        left.activeStale?.id == right.activeStale?.id
+            && left.inactiveStale.map(\.id) == right.inactiveStale.map(\.id)
+            && left.nextCandidate?.id == right.nextCandidate?.id
+    }
+
+    static func resolve(
+        accounts: [SavedAccount],
+        sortedReady: [SavedAccount],
+        now: Date
+    ) -> Self? {
+        let live = accounts.filter { !$0.archived }
+        let activeStale = live.first { $0.isActive && $0.hasRedStaleUpdate(now: now) }
+        let inactiveStale = live.filter { !$0.isActive && $0.hasRedStaleUpdate(now: now) }
+        guard activeStale != nil || !inactiveStale.isEmpty else { return nil }
+        let eligible = sortedReady.filter {
+            !$0.isActive && !$0.archived && !$0.hasRedStaleUpdate(now: now)
+        }
+        let nextCandidate = eligible.first { !$0.planBand.isFree } ?? eligible.first
+        return Self(
+            activeStale: activeStale,
+            inactiveStale: inactiveStale,
+            nextCandidate: nextCandidate
+        )
     }
 }

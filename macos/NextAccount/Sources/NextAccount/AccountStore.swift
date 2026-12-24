@@ -560,6 +560,16 @@ final class AccountStore: ObservableObject {
         }
     }
 
+    /// Archive a red-stale account. When it is currently active, switch to `next`
+    /// first and archive it only after the new session is accepted.
+    func archiveAndSwitch(_ stale: SavedAccount, to next: SavedAccount) {
+        if stale.isActive {
+            activate(next, force: true, archiveAfterSwitch: stale)
+        } else {
+            archive(stale)
+        }
+    }
+
     func restore(_ account: SavedAccount) {
         run {
             _ = try await self.cli.data(arguments: ["archive", account.id.uuidString, "--restore", "--json"])
@@ -1389,7 +1399,7 @@ final class AccountStore: ObservableObject {
         }
     }
 
-    func activate(_ account: SavedAccount, force: Bool = false) {
+    func activate(_ account: SavedAccount, force: Bool = false, archiveAfterSwitch: SavedAccount? = nil) {
         run(switching: true) {
             let desktopWasRunning = ChatGPTDesktop.isRunning
             // Force path: save live auth WHILE Desktop may still be running,
@@ -1458,6 +1468,15 @@ final class AccountStore: ObservableObject {
                 throw CLIError(Self.desktopAcceptanceFailureMessage(acceptance))
             }
             self.applyActivatedAccount(activated.account)
+            var didArchiveStale = false
+            if let stale = archiveAfterSwitch, stale.id != activated.account.id {
+                do {
+                    _ = try await self.cli.data(arguments: ["archive", stale.id.uuidString, "--json"])
+                    didArchiveStale = true
+                } catch {
+                    Diagnostics.logFailure("archive stale account after switch", error)
+                }
+            }
             try await self.reloadAccountsAfterSwitch()
             if self.accounts.contains(where: { $0.id == activated.account.id && $0.isActive }) {
                 self.lastQuotaRefreshAt = .now
@@ -1469,7 +1488,12 @@ final class AccountStore: ObservableObject {
                 hydration: force ? .coldAfterRelaunch : .warm
             )
             let closed = activated.warnings?.count ?? 0
-            if closed > 0 {
+            if didArchiveStale, let stale = archiveAfterSwitch {
+                self.showToast(AppLanguage.text(
+                    "Đã cất \(stale.displayName) và chuyển sang \(activated.account.email).",
+                    "Archived \(stale.displayName) and switched to \(activated.account.email)."
+                ))
+            } else if closed > 0 {
                 self.showToast(AppLanguage.text(
                     "Đã chuyển sang \(activated.account.email) (đã đóng \(closed) tiến trình Codex/ChatGPT).",
                     "Switched to \(activated.account.email) (closed \(closed) Codex/ChatGPT process(es))."
@@ -3228,6 +3252,10 @@ final class AccountStore: ObservableObject {
                     logSessionResume("switch \(phase) +\(self.elapsedMs(since: switchStart))ms")
                 }
                 let previousAccountID = decision.activeAccountId
+                let outgoingAccount = previousAccountID.flatMap { id in
+                    self.accounts.first(where: { $0.id == id })
+                }
+                let outgoingWasStaleRed = outgoingAccount?.hasRedStaleUpdate(now: .now) == true
                 let candidateName = decision.candidateDisplayName
                     ?? AppLanguage.text("tài khoản khác", "another account")
                 // Freeze interrupted threads BEFORE quitting Desktop. OWL 26.1106+
@@ -3339,9 +3367,16 @@ final class AccountStore: ObservableObject {
                 }
                 try await reloadAccountsAfterSwitch()
                 mark("reloaded — resume begins")
-                autoSwitchState = .switched(applied.candidateDisplayName ?? candidateName)
+                let switchedName = applied.candidateDisplayName ?? candidateName
+                autoSwitchState = .switched(switchedName)
                 autoSwitchAllExhaustedNotified = false
                 autoSwitchCooldownUntil = Date.now.addingTimeInterval(8)
+                if outgoingWasStaleRed, let staleName = outgoingAccount?.displayName {
+                    showToast(AppLanguage.text(
+                        "Đã tự chuyển sang \(switchedName). Gợi ý cất \(staleName) do báo cập nhật đỏ.",
+                        "Auto-switched to \(switchedName). Suggest archiving stale account \(staleName)."
+                    ))
+                }
                 // Always cold: apply path quit/cleared or Desktop was already down.
                 await self.applySessionResumeIfNeeded(
                     applied.sessionResume,
@@ -5230,6 +5265,41 @@ struct TokenUsageDay: Identifiable, Decodable {
     var id: String { date }
 }
 
+/// Coarse subscription tier used for clear Free vs paid grouping and badges.
+enum AccountPlanBand: Equatable {
+    case pro
+    case plus
+    case team
+    case business
+    case enterprise
+    case edu
+    case free
+    case other
+
+    var isFree: Bool { self == .free }
+    var isPaid: Bool { !isFree }
+
+    func shortBadge(planLabel: String?) -> String? {
+        switch self {
+        case .pro: return "PRO"
+        case .plus: return "PLUS"
+        case .team: return "TEAM"
+        case .business: return "BIZ"
+        case .enterprise: return "ENT"
+        case .edu: return "EDU"
+        case .free:
+            let lower = (planLabel ?? "").lowercased()
+            let words = lower.replacingOccurrences(of: "-", with: " ")
+                .replacingOccurrences(of: "_", with: " ")
+                .split(whereSeparator: \.isWhitespace)
+            return words.contains("go") && !words.contains("free") ? "GO" : "FREE"
+        case .other:
+            let trimmed = (planLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed.uppercased()
+        }
+    }
+}
+
 struct SavedAccount: Identifiable, Decodable {
     let id: UUID
     let provider: String
@@ -5498,6 +5568,43 @@ struct SavedAccount: Identifiable, Decodable {
         }
     }
 
+    /// Typed plan tier used to separate Free/Go from paid plans (Plus/Pro/Team).
+    var planBand: AccountPlanBand {
+        switch planSortRank {
+        case 0: return .pro
+        case 1: return .plus
+        case 2: return .business
+        case 3: return .team
+        case 4: return .enterprise
+        case 5: return .edu
+        case 6: return .free
+        default:
+            if planLabelHasFreeOrGoWord(planLabel) { return .free }
+            let trimmed = (planLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty && usage?.primaryWindowLabel == "1M" { return .free }
+            return .other
+        }
+    }
+
+    static let activeStaleUpdateMinutes = 10
+    static let inactiveStaleUpdateMinutes = 20
+
+    func usageAgeMinutes(now: Date) -> Int? {
+        guard let fetched = usage?.fetchedAt?.value else { return nil }
+        return Int(max(0, now.timeIntervalSince(fetched)) / 60)
+    }
+
+    /// True when the account displays a red stale update warning or a blocking error.
+    func hasRedStaleUpdate(now: Date) -> Bool {
+        if archived { return false }
+        if usageErrorBlocksActivation { return true }
+        guard let age = usageAgeMinutes(now: now) else { return false }
+        if isActive || usageError != nil {
+            return age > Self.activeStaleUpdateMinutes
+        }
+        return age > Self.inactiveStaleUpdateMinutes
+    }
+
     /// Single source of truth for where an account belongs in the triage board.
     /// Every view (sidebar, hero, board) derives grouping from this instead of
     /// re-implementing the same filter chain.
@@ -5608,7 +5715,7 @@ func accountSortIsOrderedByWeeklyQuota(_ left: SavedAccount, _ right: SavedAccou
 /// Menu-bar popover sizing. Only the list needs arithmetic: everything around it
 /// sizes itself and the popover follows the SwiftUI content.
 enum MenuBarRosterLayout {
-    static let compactWidth: CGFloat = 480
+    static let compactWidth: CGFloat = 512
     static let expandedWidth: CGFloat = 640
     static let rowHeight: CGFloat = 32
     static let rowDetailHeight: CGFloat = 46

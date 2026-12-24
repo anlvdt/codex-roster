@@ -51,6 +51,7 @@ struct PrismQuickSwitchDeck: View {
     @State private var openRowID: UUID?
     @State private var isSearchVisible = false
     @State private var searchQuery = ""
+    @State private var dismissedStaleIDs: Set<UUID> = []
     @FocusState private var isSearchFocused: Bool
 
     var openSettings: () -> Void = {}
@@ -86,9 +87,12 @@ struct PrismQuickSwitchDeck: View {
     }
 
     /// Suggestion only: auto-switch re-checks live quota and ranks on its own.
-    private var suggestedAccount: SavedAccount? {
+    private func suggestedAccount(now: Date) -> SavedAccount? {
         let ready = store.sortedAccounts(store.accounts.filter { $0.triage == .ready && !$0.isActive })
-        return ready.first { !$0.showsFreePlanChip } ?? ready.first
+        return ready.first { !$0.planBand.isFree && !$0.hasRedStaleUpdate(now: now) }
+            ?? ready.first { !$0.planBand.isFree }
+            ?? ready.first { !$0.hasRedStaleUpdate(now: now) }
+            ?? ready.first
     }
 
     private func shortcuts(_ sections: [RosterTimelineSection]) -> [UUID: Int] {
@@ -153,9 +157,21 @@ struct PrismQuickSwitchDeck: View {
         let emptyAt = QuotaTimeline.emptyDate(active: activeAccount, forecast: store.quotaForecast, now: now)
         let outlook = QuotaOutlook.resolve(accounts: store.accounts, names: names, emptyAt: emptyAt, now: now)
         let sections = sections(now: now)
+        let sortedReady = store.sortedAccounts(store.accounts.filter { $0.triage == .ready && !$0.isActive })
+        let staleSuggestion = StaleArchiveSuggestion.resolve(
+            accounts: store.accounts, sortedReady: sortedReady, now: now
+        )
+        let visibleStaleSuggestion = staleSuggestion.flatMap { suggestion in
+            suggestion.allStaleIDs.isSubset(of: dismissedStaleIDs) ? nil : suggestion
+        }
         return VStack(alignment: .leading, spacing: 0) {
-            header(outlook)
+            header(outlook, now: now)
                 .padding(.horizontal, 16)
+            if let visibleStaleSuggestion {
+                staleArchiveBanner(visibleStaleSuggestion, now: now)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+            }
             if let notice {
                 noticeRow(notice)
                     .padding(.horizontal, 16)
@@ -164,7 +180,12 @@ struct PrismQuickSwitchDeck: View {
             if activeAccount != nil {
                 VStack(spacing: 2) {
                     axisRow(now: now)
-                    activeRow(now: now, emptyAt: emptyAt, handover: outlook.handover)
+                    activeRow(
+                        now: now,
+                        emptyAt: emptyAt,
+                        handover: outlook.handover,
+                        nextCandidate: staleSuggestion?.nextCandidate ?? suggestedAccount(now: now)
+                    )
                 }
                 .padding(.top, 12)
             }
@@ -179,7 +200,7 @@ struct PrismQuickSwitchDeck: View {
 
     // MARK: - Headline
 
-    private func header(_ outlook: QuotaOutlook) -> some View {
+    private func header(_ outlook: QuotaOutlook, now: Date) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .top, spacing: 4) {
                 Text(headline(outlook))
@@ -206,9 +227,9 @@ struct PrismQuickSwitchDeck: View {
                 moreActionsMenu
             }
             HStack(spacing: 10) {
-                statusLine(outlook)
+                statusLine(outlook, now: now)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                headerAction(outlook)
+                headerAction(outlook, now: now)
             }
             .frame(minHeight: 28)
         }
@@ -244,7 +265,7 @@ struct PrismQuickSwitchDeck: View {
     }
 
     @ViewBuilder
-    private func statusLine(_ outlook: QuotaOutlook) -> some View {
+    private func statusLine(_ outlook: QuotaOutlook, now: Date) -> some View {
         Group {
             if store.isSwitching {
                 HStack(spacing: 6) {
@@ -258,7 +279,7 @@ struct PrismQuickSwitchDeck: View {
                 )
                 .foregroundStyle(toast.kind == .success ? TimelinePalette.ink : TimelinePalette.low)
             } else {
-                Text(autoSwitchProgress ?? followUp(outlook))
+                Text(autoSwitchProgress ?? followUp(outlook, now: now))
             }
         }
         .font(.system(size: 13))
@@ -267,7 +288,7 @@ struct PrismQuickSwitchDeck: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func followUp(_ outlook: QuotaOutlook) -> String {
+    private func followUp(_ outlook: QuotaOutlook, now: Date) -> String {
         if case .allOut(_, let first) = outlook {
             return first.map { language.text("\($0) có lại sớm nhất.", "\($0) comes back first.") }
                 ?? language.text("Làm mới để kiểm tra lại.", "Refresh to check again.")
@@ -275,7 +296,7 @@ struct PrismQuickSwitchDeck: View {
         guard !store.accounts.isEmpty else {
             return language.text("Theo dõi quota và chuyển phiên từ thanh menu.", "Track quota and switch sessions from the menu bar.")
         }
-        guard let next = suggestedAccount.map(name) else {
+        guard let next = suggestedAccount(now: now).map(name) else {
             return language.text("Chưa có tài khoản nào khác sẵn sàng.", "No other account is ready.")
         }
         return store.autoSwitchWhenExhausted
@@ -307,7 +328,7 @@ struct PrismQuickSwitchDeck: View {
     }
 
     @ViewBuilder
-    private func headerAction(_ outlook: QuotaOutlook) -> some View {
+    private func headerAction(_ outlook: QuotaOutlook, now: Date) -> some View {
         switch outlook {
         case .needsLogin:
             if let id = activeAccount?.id {
@@ -316,7 +337,7 @@ struct PrismQuickSwitchDeck: View {
         case .noSession where store.accounts.isEmpty:
             primaryButton(language.text("Thêm tài khoản", "Add accounts"), action: openAddAccountFlow)
         default:
-            if let target = suggestedAccount {
+            if let target = suggestedAccount(now: now) {
                 primaryButton(language.text("Chuyển ngay", "Switch now")) { activate(target.id) }
                     .help(language.text("Chuyển sang \(name(target))", "Switch to \(name(target))"))
                     .accessibilityLabel(language.text("Chuyển ngay sang \(name(target))", "Switch now to \(name(target))"))
@@ -379,6 +400,118 @@ struct PrismQuickSwitchDeck: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
+    private func staleArchiveBanner(_ suggestion: StaleArchiveSuggestion, now: Date) -> some View {
+        let title: String
+        let detail: String
+        let actionTitle: String?
+        let action: (() -> Void)?
+
+        if let active = suggestion.activeStale {
+            let age = active.usageAgeMinutes(now: now).map { TimelineCopy.staleAge(minutes: $0, language.language) }
+                ?? language.text("Lỗi cập nhật", "Update error")
+            title = "\(name(active)) · \(age)"
+            if let next = suggestion.nextCandidate {
+                let extraCount = suggestion.inactiveStale.count
+                if extraCount > 0 {
+                    detail = language.text(
+                        "Gợi ý cất tài khoản này và chuyển sang \(name(next)) (còn \(extraCount) tk khác cũng cũ).",
+                        "Suggest archiving this account and switching to \(name(next)) (\(extraCount) more stale)."
+                    )
+                } else {
+                    detail = language.text(
+                        "Gợi ý cất tài khoản này và chuyển sang \(name(next)).",
+                        "Suggest archiving this account and switching to \(name(next))."
+                    )
+                }
+                actionTitle = language.text("Cất & chuyển", "Archive & switch")
+                action = { store.archiveAndSwitch(active, to: next) }
+            } else {
+                detail = language.text(
+                    "Không cập nhật được quota. Hãy thêm hoặc chọn tài khoản khác trước khi cất.",
+                    "Quota hasn't updated. Switch to another account before archiving."
+                )
+                actionTitle = language.text("Làm mới", "Refresh")
+                action = { refreshEverything() }
+            }
+        } else if suggestion.inactiveStale.count == 1, let first = suggestion.inactiveStale.first {
+            let age = first.usageAgeMinutes(now: now).map { TimelineCopy.compactAge(minutes: $0, language.language) } ?? "—"
+            title = language.text("\(name(first)) báo cập nhật cũ", "\(name(first)) has a stale update")
+            detail = language.text(
+                "Cập nhật cách đây \(age). Gợi ý cất tài khoản này.",
+                "Last updated \(age) ago. Suggest archiving it."
+            )
+            actionTitle = language.text("Cất", "Archive")
+            action = { store.archive(first) }
+        } else {
+            let count = suggestion.inactiveStale.count
+            title = language.text(
+                "\(count) tài khoản báo cập nhật đỏ quá hạn",
+                "\(count) accounts have red stale updates"
+            )
+            detail = language.text(
+                "Gợi ý cất để giữ danh sách gọn và tránh chuyển nhầm.",
+                "Suggest archiving them to keep the roster clean."
+            )
+            actionTitle = language.text("Cất tất cả (\(count))", "Archive all (\(count))")
+            action = { store.setArchived(suggestion.inactiveStale, archived: true) }
+        }
+
+        return HStack(alignment: .center, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(TimelinePalette.low)
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(title)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(TimelinePalette.low)
+                    .lineLimit(1)
+                Text(detail)
+                    .font(.system(size: 11))
+                    .foregroundStyle(TimelinePalette.ink.opacity(0.85))
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if let actionTitle, let action {
+                Button {
+                    PrismTheme.triggerHaptic()
+                    action()
+                } label: {
+                    Text(actionTitle)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(TimelinePalette.onQuota)
+                        .padding(.horizontal, 9)
+                        .frame(height: 24)
+                        .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(TimelinePalette.low))
+                }
+                .buttonStyle(TactilePillButtonStyle())
+                .disabled(store.isBusyForActions || store.isWorking)
+                .fixedSize()
+            }
+            Button {
+                dismissedStaleIDs.formUnion(suggestion.allStaleIDs)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(TimelinePalette.secondary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(language.text("Ẩn gợi ý", "Dismiss suggestion"))
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(TimelinePalette.low.opacity(0.10))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(TimelinePalette.low.opacity(0.30), lineWidth: 0.75)
+        )
+    }
+
     // MARK: - Lanes
 
     private func axisRow(now: Date) -> some View {
@@ -397,21 +530,20 @@ struct PrismQuickSwitchDeck: View {
     private func freshness(now: Date) -> some View {
         let fetched = activeAccount?.usage?.fetchedAt?.value
         let minutes = fetched.map { Int(max(0, now.timeIntervalSince($0)) / 60) }
-        let text = minutes.map {
-            $0 < 1 ? language.text("Vừa cập nhật", "Updated just now")
-                : language.text("Cập nhật \($0) phút trước", "Updated \($0)m ago")
-        }
+        let text = minutes.map { TimelineCopy.staleAge(minutes: $0, language.language) }
         return Text(text ?? "")
-            .foregroundStyle((minutes ?? 0) > 10 ? TimelinePalette.low : TimelinePalette.secondary)
+            .foregroundStyle((minutes ?? 0) > SavedAccount.activeStaleUpdateMinutes ? TimelinePalette.low : TimelinePalette.secondary)
             .lineLimit(1)
+            .minimumScaleFactor(0.85)
     }
 
     @ViewBuilder
-    private func activeRow(now: Date, emptyAt: Date?, handover: Date?) -> some View {
+    private func activeRow(now: Date, emptyAt: Date?, handover: Date?, nextCandidate: SavedAccount?) -> some View {
         if let account = activeAccount {
             RosterTimelineRow(
                 account: account, name: name(account), now: now, emptyAt: emptyAt, handover: handover, isProminent: true,
                 shortcutIndex: nil, isOpen: openRowID == account.id,
+                nextCandidateForArchive: nextCandidate,
                 toggle: { toggleRow(account.id) },
                 openEditAccount: openEditAccount, openReloginFlow: openReloginFlow
             )
@@ -441,9 +573,7 @@ struct PrismQuickSwitchDeck: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(sections) { section in
-                        Text(title(of: section.kind))
-                            .font(.system(size: 12))
-                            .foregroundStyle(TimelinePalette.secondary)
+                        sectionHeader(for: section)
                             .padding(.bottom, 3)
                             .frame(height: MenuBarRosterLayout.sectionHeaderHeight, alignment: .bottomLeading)
                             .padding(.horizontal, 16)
@@ -458,6 +588,7 @@ struct PrismQuickSwitchDeck: View {
                                 account: account, name: names[account.id] ?? account.displayName, now: now, emptyAt: nil, handover: handover, isProminent: false,
                                 shortcutIndex: isSearchVisible ? nil : shortcuts[account.id],
                                 isOpen: openRowID == account.id,
+                                nextCandidateForArchive: nil,
                                 toggle: { toggleRow(account.id) },
                                 openEditAccount: openEditAccount, openReloginFlow: openReloginFlow
                             )
@@ -471,10 +602,46 @@ struct PrismQuickSwitchDeck: View {
         }
     }
 
+    private func sectionHeader(for section: RosterTimelineSection) -> some View {
+        let count = section.accounts.count
+        let summary: String = {
+            switch section.kind {
+            case .ready:
+                let order: [(AccountPlanBand, String)] = [
+                    (.pro, "Pro"), (.plus, "Plus"), (.team, "Team"),
+                    (.business, "Biz"), (.enterprise, "Ent"), (.edu, "Edu"), (.other, language.text("Khác", "Other")),
+                ]
+                let counts = Dictionary(grouping: section.accounts, by: \.planBand).mapValues(\.count)
+                let parts = order.compactMap { band, label in
+                    counts[band].map { "\($0) \(label)" }
+                }
+                return parts.isEmpty ? "\(count)" : parts.joined(separator: " · ")
+            case .readyFree:
+                return language.text("\(count) · Không tự chuyển", "\(count) · No auto-switch")
+            case .active:
+                return ""
+            case .waiting, .needsAction, .archived:
+                return "\(count)"
+            }
+        }()
+        return HStack(spacing: 8) {
+            Text(title(of: section.kind))
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(section.kind == .ready ? TimelinePalette.ink : TimelinePalette.secondary)
+            Spacer(minLength: 0)
+            if !summary.isEmpty {
+                Text(summary)
+                    .font(.system(size: 10.5).monospacedDigit())
+                    .foregroundStyle(TimelinePalette.secondary)
+            }
+        }
+    }
+
     private func title(of kind: RosterTimelineSection.Kind) -> String {
         switch kind {
         case .active: language.text("Đang dùng", "In use")
-        case .ready: language.text("Dùng được ngay", "Ready now")
+        case .ready: language.text("Plus / Pro / Team", "Plus / Pro / Team")
+        case .readyFree: language.text("Free", "Free")
         case .waiting: language.text("Chờ reset", "Waiting for reset")
         case .needsAction: language.text("Cần xử lý", "Needs attention")
         case .archived: language.text("Đã cất", "Archived")
@@ -750,6 +917,7 @@ private struct RosterTimelineRow: View {
     let isProminent: Bool
     let shortcutIndex: Int?
     let isOpen: Bool
+    let nextCandidateForArchive: SavedAccount?
     let toggle: () -> Void
     let openEditAccount: (SavedAccount) -> Void
     let openReloginFlow: (UUID) -> Void
@@ -760,6 +928,7 @@ private struct RosterTimelineRow: View {
         let targetID = account.id
         let lane = QuotaTimeline.lane(for: account, now: now, emptyAt: emptyAt)
         let state = TimelineCopy.quotaState(account, lane: lane, now: now, language.language)
+        let isStale = account.hasRedStaleUpdate(now: now)
         let rowHeight: CGFloat = isProminent ? 56 : MenuBarRosterLayout.rowHeight
 
         return VStack(spacing: 0) {
@@ -767,29 +936,51 @@ private struct RosterTimelineRow: View {
                 TimelineColumns {
                     if isProminent {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(name).font(.system(size: 13, weight: .semibold))
+                            HStack(spacing: 5) {
+                                Text(name)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .lineLimit(1)
+                                PlanTierBadgeView(band: account.planBand, planLabel: account.planLabel)
+                            }
                             Text(state)
-                                .font(.system(size: 12).monospacedDigit())
-                                .foregroundStyle(TimelinePalette.secondary)
+                                .font(.system(size: 11.5).monospacedDigit())
+                                .foregroundStyle(isStale ? TimelinePalette.low : TimelinePalette.secondary)
                                 .minimumScaleFactor(0.85)
                         }
                     } else {
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        HStack(alignment: .center, spacing: 5) {
                             Text(shortcutIndex.map(String.init) ?? "")
                                 .font(.system(size: 11).monospacedDigit())
                                 .foregroundStyle(TimelinePalette.secondary)
-                                .frame(width: 10, alignment: .leading)
-                            Text(name).font(.system(size: 13, weight: .medium))
+                                .frame(width: 11, alignment: .leading)
+                            Text(name)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            if isStale, let age = account.usageAgeMinutes(now: now) {
+                                Text(TimelineCopy.compactAge(minutes: age, language.language))
+                                    .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(TimelinePalette.low)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(Capsule().fill(TimelinePalette.low.opacity(0.12)))
+                                    .fixedSize()
+                            }
+                            Spacer(minLength: 2)
+                            PlanTierBadgeView(band: account.planBand, planLabel: account.planLabel)
                         }
                     }
                 } lane: {
                     QuotaLaneView(
-                        lane: lane, now: now, handover: handover, height: isProminent ? 40 : 16, rowHeight: rowHeight,
-                        tint: isProminent ? TimelinePalette.quota : TimelinePalette.quotaQuiet,
+                        lane: lane, now: now, handover: handover, height: isProminent ? 38 : 18, rowHeight: rowHeight,
+                        remainingPercent: account.primaryQuotaWindow?.displayRemainingPercent,
+                        isProminent: isProminent,
+                        isStale: isStale,
+                        recoveryDate: QuotaTimeline.recoveryDate(of: account, now: now),
                         language: language.language
                     )
                 } week: {
-                    WeeklyRemainingLabel(account: account)
+                    WeeklyRemainingLabel(account: account, isStale: isStale)
                 }
                 .lineLimit(1)
                 .foregroundStyle(TimelinePalette.ink)
@@ -934,6 +1125,19 @@ private struct RosterTimelineRow: View {
             .lineLimit(1)
             .foregroundStyle(TimelinePalette.secondary)
             .frame(maxWidth: .infinity, alignment: .leading)
+            if account.hasRedStaleUpdate(now: now) {
+                if account.isActive, let next = nextCandidateForArchive {
+                    action(language.text("Cất & chuyển", "Archive & switch"), tint: TimelinePalette.low) {
+                        store.archiveAndSwitch(account, to: next)
+                    }
+                    .disabled(store.isBusyForActions || store.isWorking)
+                } else if !account.isActive && !account.archived {
+                    action(language.text("Cất", "Archive"), tint: TimelinePalette.low) {
+                        store.archive(account)
+                    }
+                    .disabled(store.isBusyForActions || store.isWorking)
+                }
+            }
             if account.requiresLogin {
                 action(language.text("Đăng nhập lại", "Sign in again")) { openReloginFlow(account.id) }
             } else if canOfferSwitch && !account.isActive {
@@ -950,11 +1154,11 @@ private struct RosterTimelineRow: View {
         .frame(height: MenuBarRosterLayout.rowDetailHeight)
     }
 
-    private func action(_ title: String, perform: @escaping () -> Void) -> some View {
+    private func action(_ title: String, tint: Color = TimelinePalette.quota, perform: @escaping () -> Void) -> some View {
         Button(action: perform) {
             Text(title)
                 .fontWeight(.medium)
-                .foregroundStyle(TimelinePalette.quota)
+                .foregroundStyle(tint)
                 .frame(height: 26)
                 .contentShape(Rectangle())
         }

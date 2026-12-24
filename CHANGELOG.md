@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased
+## v0.6.0 - 2026-12-24
+
+### Added
+
+- **Menu-bar quota timeline popover** showing every account's quota on one shared 5-hour clock, with a live 5-bar menu-bar quota icon and sidebar Settings window.
+- **Red-stale account auto-switch & archive suggestion**: active accounts whose update is older than 10 minutes (or carrying a blocking usage error) automatically switch to the next usable paid account instead of stalling on `usage_unknown`, and the popover offers a one-click **Archive & switch** / **Archive** banner and row actions.
+- **Clear Free vs Plus/Pro/Team grouping** with dedicated section headers (`Plus / Pro / Team` with plan counts, `Free` marked no auto-switch) and aligned per-row plan badges (`PRO`, `PLUS`, `TEAM`, `BIZ`, `ENT`, `EDU`, `FREE`, `GO`).
+- **Upgraded quota status bars**: semantic Light/Dark health colors (green ≥50%, amber 20–49%, red <20%, muted stale), rounded tracks with hour gridlines, crisp 1.5pt top-edge line, high-contrast leading `%` / recovery badges, status capsules, and weekly mini progress bars (`1M` indicator on Free rows).
+- **Bulk account importer**, isolated Chrome private-tab login, and Free / Team / Business workspace separation.
+- **Banked reset advice** and hardened auto-resume (including pre-quit capture on OWL 26.1106+ and `queue_1.sqlite` Resume handling).
 
 Audit-driven hardening from [docs/audit-2026-10-18](docs/audit-2026-10-18/00-MASTER-AUDIT.md).
 Per-item status and evidence: [IMPLEMENTATION-STATUS.md](docs/audit-2026-10-18/IMPLEMENTATION-STATUS.md).
